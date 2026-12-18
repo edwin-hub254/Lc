@@ -199,10 +199,11 @@ function register() {
   const username = document.getElementById('reg-user').value.trim().toLowerCase();
   const pass = document.getElementById('reg-pass').value;
   const displayName = document.getElementById('reg-name').value.trim() || username;
-  const location = document.getElementById('reg-location').value.trim() || 'Unknown';
+  const location = document.getElementById('reg-location').value.trim();
 
   if (!username || !pass) return toast('Username and password required');
   if (pass.length < 4) return toast('Password must be at least 4 characters');
+  if (!location) return toast('Please enter your city / location');
   if (db.users[username]) return toast('Username already taken');
 
   db.users[username] = {
@@ -216,8 +217,9 @@ function register() {
   document.getElementById('login-user').value = username;
   document.getElementById('reg-user').value = '';
   document.getElementById('reg-pass').value = '';
+  document.getElementById('reg-name').value = '';
+  document.getElementById('reg-location').value = '';
 }
-
 function login() {
   const username = document.getElementById('login-user').value.trim().toLowerCase();
   const pass = document.getElementById('login-pass').value;
@@ -851,6 +853,22 @@ function renderAdminTab() {
 
 function tabOverview() {
   const on = onlineUsers();
+  const locCount = {};
+  Object.values(db.users).forEach(u => {
+    const loc = (u.location || 'Unknown').trim() || 'Unknown';
+    locCount[loc] = (locCount[loc] || 0) + 1;
+  });
+  const locRows = Object.entries(locCount)
+    .sort((a, b) => b[1] - a[1])
+    .map(([loc, n]) => `
+      <div class="online-row">
+        <div>
+          <div class="online-name">📍 ${esc(loc)}</div>
+        </div>
+        <span class="online-pill">${n} user${n === 1 ? '' : 's'}</span>
+      </div>
+    `).join('') || '<div class="empty">No location data yet</div>';
+
   return `
     <div class="adm-card">
       <h3>Platform snapshot</h3>
@@ -860,6 +878,12 @@ function tabOverview() {
         <div class="stat"><b>${on.length}</b><span>Online</span></div>
       </div>
     </div>
+
+    <div class="adm-card">
+      <h3>Location stats (all registered users)</h3>
+      ${locRows}
+    </div>
+
     <div class="adm-card">
       <h3>Chat status</h3>
       <div class="adm-row">
