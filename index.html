@@ -1,0 +1,202 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1.0,maximum-scale=1.0">
+<title>Ladies Corner — Safe haven for ladies</title>
+<link rel="stylesheet" href="style.css">
+<link href="https://fonts.googleapis.com/css2?family=Poppins:wght@300;400;500;600;700&family=Playfair+Display:wght@600;700&display=swap" rel="stylesheet">
+</head>
+<body>
+
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <linearGradient id="lcGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#ff8fb1"/>
+      <stop offset="0.55" stop-color="#ff4d8d"/>
+      <stop offset="1" stop-color="#c9184a"/>
+    </linearGradient>
+  </defs>
+</svg>
+
+<!-- AUTH -->
+<div id="auth-screen" class="screen">
+  <div class="auth-wrap">
+    <div class="auth-hero">
+      <div class="hero-mark" id="logo-auth" title="Ladies Corner">
+        <svg viewBox="0 0 48 48" width="64" height="64">
+          <g fill="url(#lcGrad)">
+            <ellipse cx="24" cy="12" rx="5.5" ry="9"/>
+            <ellipse cx="24" cy="36" rx="5.5" ry="9"/>
+            <ellipse cx="12" cy="24" rx="9" ry="5.5"/>
+            <ellipse cx="36" cy="24" rx="9" ry="5.5"/>
+            <ellipse cx="15.5" cy="15.5" rx="5.5" ry="8.5" transform="rotate(-45 15.5 15.5)"/>
+            <ellipse cx="32.5" cy="32.5" rx="5.5" ry="8.5" transform="rotate(-45 32.5 32.5)"/>
+            <ellipse cx="32.5" cy="15.5" rx="5.5" ry="8.5" transform="rotate(45 32.5 15.5)"/>
+            <ellipse cx="15.5" cy="32.5" rx="5.5" ry="8.5" transform="rotate(45 15.5 32.5)"/>
+          </g>
+          <circle cx="24" cy="24" r="6.5" fill="#fff"/>
+          <circle cx="24" cy="24" r="3.2" fill="url(#lcGrad)"/>
+        </svg>
+      </div>
+      <h1 class="hero-title">Ladies Corner</h1>
+      <p class="hero-tag">Safe haven for ladies</p>
+      <ul class="hero-list">
+        <li>💬 Speak freely — anonymous comments</li>
+        <li>🤝 Add friends &amp; chat privately</li>
+        <li>📸 Share your story with photos</li>
+        <li>🛡️ Moderated with care</li>
+      </ul>
+    </div>
+
+    <div class="auth-card">
+      <div id="login-form" class="form-block">
+        <h2>Welcome back</h2>
+        <p class="sub">Step into your safe space</p>
+        <input type="text" id="login-user" placeholder="Username" autocomplete="username">
+        <input type="password" id="login-pass" placeholder="Password" autocomplete="current-password">
+        <button class="btn btn-primary btn-block" onclick="login()">Enter the Corner</button>
+        <p class="switch">New here? <span onclick="showRegister()">Create an account</span></p>
+      </div>
+
+      <div id="register-form" class="form-block hidden">
+        <h2>Join the sisterhood</h2>
+        <p class="sub">It takes less than a minute</p>
+        <input type="text" id="reg-user" placeholder="Choose a username">
+        <input type="password" id="reg-pass" placeholder="Password">
+        <input type="text" id="reg-name" placeholder="Display name (optional)">
+        <input type="text" id="reg-location" placeholder="City / Location (optional)">
+        <button class="btn btn-primary btn-block" onclick="register()">Join Ladies Corner</button>
+        <p class="switch">Already have an account? <span onclick="showLogin()">Login</span></p>
+      </div>
+    </div>
+  </div>
+</div><!-- APP -->
+<div id="app" class="screen hidden">
+  <header class="app-header">
+    <div class="brand">
+      <span class="brand-mark" id="logo-main" title="Ladies Corner">
+        <svg viewBox="0 0 48 48" width="32" height="32">
+          <g fill="url(#lcGrad)">
+            <ellipse cx="24" cy="12" rx="5.5" ry="9"/>
+            <ellipse cx="24" cy="36" rx="5.5" ry="9"/>
+            <ellipse cx="12" cy="24" rx="9" ry="5.5"/>
+            <ellipse cx="36" cy="24" rx="9" ry="5.5"/>
+            <ellipse cx="15.5" cy="15.5" rx="5.5" ry="8.5" transform="rotate(-45 15.5 15.5)"/>
+            <ellipse cx="32.5" cy="32.5" rx="5.5" ry="8.5" transform="rotate(-45 32.5 32.5)"/>
+            <ellipse cx="32.5" cy="15.5" rx="5.5" ry="8.5" transform="rotate(45 32.5 15.5)"/>
+            <ellipse cx="15.5" cy="32.5" rx="5.5" ry="8.5" transform="rotate(45 15.5 32.5)"/>
+          </g>
+          <circle cx="24" cy="24" r="6.5" fill="#fff"/>
+          <circle cx="24" cy="24" r="3.2" fill="url(#lcGrad)"/>
+        </svg>
+      </span>
+      <span class="brand-name">Ladies Corner</span>
+    </div>
+
+    <div class="header-actions">
+      <button class="icon-btn" id="theme-btn" title="Light/Dark mode">🌙</button>
+      <button class="icon-btn online-btn" id="online-btn" title="Who's online">
+        <span class="online-dot"></span><span id="online-count">1</span>
+      </button>
+      <button class="icon-btn" id="bell-btn" title="Notifications">
+        🔔<span id="notif-badge" class="badge hidden">0</span>
+      </button>
+      <button class="icon-btn" id="lock-btn" title="Admin">🔒</button>
+      <button class="avatar-btn" id="hdr-avatar" onclick="showSection('profile')"></button>
+    </div>
+  </header><section id="feed" class="section">
+  <div id="announcement-banner" class="banner hidden"></div>
+  <div id="posts-container"></div>
+</section>
+
+<section id="post" class="section hidden">
+  <h2 class="sec-title">Share something</h2>
+  <div class="composer-card">
+    <textarea id="post-text" placeholder="What's on your mind, sister?"></textarea>
+    <div id="img-preview" class="img-preview"></div>
+    <label class="file-drop">
+      <input type="file" id="post-images" accept="image/*" multiple>
+      <span>📷 Add photos — max 2, auto-compressed ≤ 1 MB</span>
+    </label>
+    <label class="anon-check">
+      <input type="checkbox" id="post-anon">
+      <span>Post anonymously</span>
+    </label>
+    <button class="btn btn-primary btn-block" id="post-btn" onclick="createPost()">Post to timeline</button>
+  </div>
+</section>
+
+<section id="inbox" class="section hidden">
+  <h2 class="sec-title">Messages</h2>
+  <div id="conv-view"></div>
+  <div id="chat-view" class="hidden">
+    <div class="chat-head" id="chat-with"></div>
+    <div id="messages" class="messages"></div>
+    <div class="chat-input">
+      <input type="text" id="msg-input" placeholder="Type a message..." onkeydown="if(event.key==='Enter')sendMessage()">
+      <button class="btn btn-primary btn-sm" onclick="sendMessage()">Send</button>
+    </div>
+  </div>
+</section>
+
+<section id="friends" class="section hidden">
+  <h2 class="sec-title">Friends</h2>
+  <div class="add-friend">
+    <input type="text" id="add-friend-input" placeholder="Username to add">
+    <button class="btn btn-primary btn-sm" onclick="addFriend()">Add</button>
+  </div>
+  <div id="friends-list"></div>
+</section>
+
+<section id="profile" class="section hidden">
+  <h2 class="sec-title">My Profile</h2>
+  <div class="profile-card">
+    <div id="profile-avatar"></div>
+    <div class="profile-meta">
+      <div class="profile-name" id="profile-name"></div>
+      <div class="profile-handle" id="profile-handle"></div>
+      <div class="profile-bio" id="profile-bio"></div>
+      <div class="profile-loc" id="profile-location"></div>
+    </div>
+    <div class="profile-stats">
+      <div class="stat"><b id="stat-posts">0</b><span>Posts</span></div>
+      <div class="stat"><b id="stat-friends">0</b><span>Friends</span></div>
+    </div>
+    <label class="file-drop small">
+      <input type="file" id="profile-upload" accept="image/*">
+      <span>🖼️ Change profile picture</span>
+    </label>
+    <button class="btn btn-ghost btn-sm" style="margin-top:12px" onclick="logout()">Log out</button>
+  </div>
+</section>  <nav class="bottom-nav">
+    <button class="nav-item active" data-section="feed" onclick="showSection('feed')">
+      <span class="nav-icon">🏠</span><span>Home</span>
+    </button>
+    <button class="nav-item" data-section="post" onclick="showSection('post')">
+      <span class="nav-icon">➕</span><span>Post</span>
+    </button>
+    <button class="nav-item" data-section="inbox" onclick="showSection('inbox')">
+      <span class="nav-icon">💬</span><span>Chat</span>
+      <span class="badge hidden" id="chat-badge">0</span>
+    </button>
+    <button class="nav-item" data-section="friends" onclick="showSection('friends')">
+      <span class="nav-icon">👭</span><span>Friends</span>
+    </button>
+    <button class="nav-item" data-section="profile" onclick="showSection('profile')">
+      <span class="nav-icon">👤</span><span>Me</span>
+    </button>
+  </nav>
+</div>
+
+<div id="admin-panel" class="screen hidden"></div>
+
+<div id="modal-backdrop" class="modal-backdrop hidden" onclick="if(event.target===this)closeModal()">
+  <div class="modal" id="modal-box"></div>
+</div>
+
+<div id="toast" class="toast hidden"></div>
+
+<script src="main.js"></script>
+</body>
+</html>
