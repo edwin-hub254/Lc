@@ -118,7 +118,22 @@ function openModal(html) {
 }
 function closeModal() {
   document.getElementById('modal-backdrop').classList.add('hidden');
+  document.getElementById('modal-box').classList.remove('img-modal');
 }
+
+function openLightbox(src) {
+  openModal(`
+    <div style="text-align:center">
+      <img src="${src}" alt="Full photo"
+        style="width:100%;max-height:76vh;object-fit:contain;border-radius:14px;display:block;margin:0 auto">
+      <div class="modal-actions" style="margin-top:12px">
+        <button class="btn btn-ghost" onclick="closeModal()">Close</button>
+      </div>
+    </div>
+  `);
+  document.getElementById('modal-box').classList.add('img-modal');
+}
+
 function avatarHTML(username, size) {
   const cls = 'avatar ' + (size || '');
   if (username === 'admin') {
@@ -499,7 +514,7 @@ function renderPost(p) {
         ${(p.author === state.user || isAdminNow()) ? `<button class="icon-ghost" onclick="deletePost('${p.id}')">🗑️</button>` : ''}
       </div>
       ${p.text ? `<div class="post-text">${esc(p.text)}</div>` : ''}
-      ${p.images?.length ? `<div class="post-images">${p.images.map(i => `<img src="${i}">`).join('')}</div>` : ''}
+      ${p.images?.length ? `<div class="post-images">${p.images.map(i => `<img src="${i}" onclick="openLightbox(this.src)" title="Tap to view full photo">`).join('')}</div>` : ''}
       <div class="post-actions">
         <button class="act ${liked ? 'on' : ''}" onclick="toggleLike('${p.id}')">${liked ? '❤️' : '🤍'} ${likes.length}</button>
         <button class="act" onclick="state.openComments['${p.id}']=!state.openComments['${p.id}'];refreshPost('${p.id}')">💬 ${comments.length}</button>
