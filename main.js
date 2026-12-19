@@ -87,12 +87,23 @@ function uid() { return Date.now().toString(36) + Math.random().toString(36).sli
 function now() { return Date.now(); }
 function saveSession(username) {
   try { localStorage.setItem('lc_session_user', username); } catch (e) {}
+  try { sessionStorage.setItem('lc_session_user', username); } catch (e) {}
+  document.cookie = 'lc_session_user=' + encodeURIComponent(username) + '; path=/; max-age=2592000; SameSite=Lax';
 }
 function getSession() {
-  try { return localStorage.getItem('lc_session_user'); } catch (e) { return null; }
+  let u = null;
+  try { u = localStorage.getItem('lc_session_user'); } catch (e) {}
+  if (!u) { try { u = sessionStorage.getItem('lc_session_user'); } catch (e) {} }
+  if (!u) {
+    const m = document.cookie.match(/(?:^|;\s*)lc_session_user=([^;]+)/);
+    if (m) u = decodeURIComponent(m[1]);
+  }
+  return u || null;
 }
 function clearSession() {
   try { localStorage.removeItem('lc_session_user'); } catch (e) {}
+  try { sessionStorage.removeItem('lc_session_user'); } catch (e) {}
+  document.cookie = 'lc_session_user=; path=/; max-age=0; SameSite=Lax';
 }
 
 function esc(s) {
@@ -1415,9 +1426,28 @@ function boot() {
   document.addEventListener('keydown', e => { if (e.key === 'Escape') closeModal(); });
 
   // Start
+    // Start
   apiLoad().then(() => {
-    refreshBadges();
-    setInterval(pollTick, 3500);
+    const saved = getSession();
+    if (saved && db.users[saved] && !db.users[saved].banned) {
+      state.user = saved;
+      enterApp();
+    } else if (saved) {
+      setTimeout(async () => {
+        await apiLoad();
+        if (db.users[saved] && !db.users[saved].banned) {
+          state.user = saved;
+          enterApp();
+        } else {
+        if (state.online) { clearSession(); }
+refreshBadges();''
+          
+        }
+      }, 1200);
+    } else {
+      refreshBadges();
+    }
+        setInterval(pollTick, 3500);
     setInterval(() => { if (state.user) beat(); }, 15000);
   });
 }
