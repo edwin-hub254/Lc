@@ -85,6 +85,15 @@ function apiSave(keys) {
 
 function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 6); }
 function now() { return Date.now(); }
+function saveSession(username) {
+  try { localStorage.setItem('lc_session_user', username); } catch (e) {}
+}
+function getSession() {
+  try { return localStorage.getItem('lc_session_user'); } catch (e) { return null; }
+}
+function clearSession() {
+  try { localStorage.removeItem('lc_session_user'); } catch (e) {}
+}
 
 function esc(s) {
   return String(s == null ? '' : s).replace(/[&<>"']/g, c => (
@@ -251,9 +260,15 @@ function login() {
   if (u.banned) return toast('Your account is suspended');
 
   state.user = username;
+  saveSession(username);
   u.lastActive = now();
   apiSave(['users']);
 
+    enterApp();
+  setTimeout(checkAnnouncementPopup, 600);
+}
+
+function enterApp() {
   document.getElementById('auth-screen').classList.add('hidden');
   document.getElementById('app').classList.remove('hidden');
   renderHeaderAvatar();
@@ -261,12 +276,16 @@ function login() {
   loadAnnouncement();
   beat();
   refreshBadges();
-  setTimeout(checkAnnouncementPopup, 600);
 }
 
 function logout() {
+  if (state.user) {
+    delete db.presence[state.user];
+    apiSave(['presence']);
+  }
   state.user = null;
   state.chatWith = null;
+  clearSession();
   document.getElementById('app').classList.add('hidden');
   document.getElementById('auth-screen').classList.remove('hidden');
   document.getElementById('login-pass').value = '';
