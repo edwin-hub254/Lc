@@ -212,3 +212,20 @@ textarea{resize:vertical;min-height:110px;line-height:1.55}
 .notif-text{font-size:.84rem;line-height:1.5}
 .notif-time{font-size:.7rem;color:var(--muted);margin-top:2px}
 @media(max-width:820px){.auth-wrap{grid-template-columns:1fr}.auth-hero{padding:34px 24px}.auth-card{padding:30px 24px}}
+/* Announcement attention pulse */
+.banner{
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:10px;
+  cursor:pointer;
+  position:relative;
+}
+.banner.attn{
+  animation:bannerPulse 1.2s ease-in-out infinite;
+}
+@keyframes bannerPulse{
+  0%{box-shadow:0 0 0 0 rgba(255,77,141,.55)}
+  70%{box-shadow:0 0 0 16px rgba(255,77,141,0)}
+  100%{box-shadow:0 0 0 0 rgba(255,77,141,0)}
+}

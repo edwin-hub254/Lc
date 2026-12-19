@@ -4,11 +4,11 @@ const DEFAULTS = {
   adminPass: 'ladiesadmin',
   chatPaused: false,
   announcement: '',
+  announcementAt: 0,
   maxImageMB: 1,
   maxImages: 2,
   theme: 'light'
 };
-
 const ALL_DUTIES = {
   moderate_posts: 'Moderate posts',
   moderate_comments: 'Moderate comments',
@@ -63,13 +63,15 @@ async function apiLoad() {
   }
   applyTheme(db.settings.theme || 'light');
 }
-
+let pendingSaveKeys = new Set();
 let saveTimer = null;
 function apiSave(keys) {
+  (keys || ['users', 'posts', 'messages', 'notifs', 'settings']).forEach(k => pendingSaveKeys.add(k));
   clearTimeout(saveTimer);
   saveTimer = setTimeout(async () => {
     const payload = {};
-    (keys || ['users','posts','messages','notifs','settings']).forEach(k => payload[k] = db[k]);
+    pendingSaveKeys.forEach(k => payload[k] = db[k]);
+    pendingSaveKeys.clear();
     try {
       await fetch('/api/sync', {
         method: 'POST',
@@ -79,6 +81,7 @@ function apiSave(keys) {
     } catch (e) {}
   }, 150);
 }
+
 
 function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 6); }
 function now() { return Date.now(); }
@@ -146,6 +149,11 @@ function onlineUsers() {
   const cutoff = now() - 45000;
   return Object.keys(db.presence).filter(u => db.presence[u] > cutoff);
 }
+
+function adminUnreadCount() {
+  return db.messages.filter(m => m.to === 'admin' && !m.read).length;
+}
+
 
 function refreshBadges() {
   const oc = document.getElementById('online-count');
@@ -238,6 +246,7 @@ function login() {
   loadAnnouncement();
   beat();
   refreshBadges();
+  setTimeout(checkAnnouncementPopup, 600);
 }
 
 function logout() {
@@ -618,6 +627,15 @@ function openNotif(id) {
   const n = db.notifs.find(x => x.id === id);
   if (!n) return;
   closeModal();
+
+  if (n.type === 'announcement') {
+    openAnnouncementModal(
+      n.announcement || db.settings.announcement,
+      n.announcementAt || db.settings.announcementAt
+    );
+    return;
+  }
+
   if (n.type === 'message' || n.type === 'admin_message') {
     showSection('inbox');
     openChat(n.from === 'admin' ? 'admin' : n.from);
@@ -776,11 +794,74 @@ function onProfileUpload(e) {
 function loadAnnouncement() {
   const b = document.getElementById('announcement-banner');
   if (!b) return;
-  if (db.settings.announcement) {
-    b.textContent = '📢 ' + db.settings.announcement;
-    b.classList.remove('hidden');
-  } else b.classList.add('hidden');
+  const s = db.settings;
+  if (!s.announcement) {
+    b.innerHTML = '';
+    b.classList.add('hidden');
+    b.classList.remove('attn');
+    return;
+  }
+  const seen = state.user ? (db.users[state.user]?.lastAnnouncementAt || 0) : 0;
+  const unread = state.user && (s.announcementAt || 0) > seen;
+  const short = s.announcement.length > 85
+    ? s.announcement.slice(0, 85) + '…'
+    : s.announcement;
+  b.innerHTML = `<span>📢 ${esc(short)}</span>
+    <button class="btn btn-xs btn-primary" onclick="event.stopPropagation();openAnnouncementModal()">${unread ? 'Read' : 'View'}</button>`;
+  b.onclick = () => openAnnouncementModal();
+  b.classList.remove('hidden');
+  b.classList.toggle('attn', !!unread);
 }
+
+function openAnnouncementModal(textOverride, atOverride) {
+  const text = textOverride || db.settings.announcement;
+  if (!text) return;
+  const at = atOverride || db.settings.announcementAt;
+  openModal(`
+    <h3>📢 Announcement from Admin</h3>
+    <p class="modal-sub">${at ? timeAgo(at) : 'Important update'}</p>
+    <div style="font-size:.95rem;line-height:1.7;white-space:pre-wrap;background:var(--cream);padding:14px;border-radius:14px;max-height:50vh;overflow-y:auto">${esc(text)}</div>
+    <div class="modal-actions" style="margin-top:14px">
+      <button class="btn btn-primary" onclick="markAnnouncementRead()">I've read it ✓</button>
+    </div>
+  `);
+}
+
+function markAnnouncementRead() {
+  if (state.user && db.users[state.user]) {
+    db.users[state.user].lastAnnouncementAt = db.settings.announcementAt || now();
+    apiSave(['users']);
+  }
+  let changed = false;
+  db.notifs.forEach(n => {
+    if (n.user === state.user && n.type === 'announcement' && !n.read) {
+      n.read = true;
+      changed = true;
+    }
+  });
+  if (changed) apiSave(['notifs']);
+  refreshBadges();
+  loadAnnouncement();
+  closeModal();
+  toast('Announcement marked as read');
+}
+
+let lastPopupAt = 0;
+function checkAnnouncementPopup() {
+  if (!state.user || !db.users[state.user]) return;
+  const s = db.settings;
+  if (!s.announcement || !s.announcementAt) return;
+  const seen = db.users[state.user].lastAnnouncementAt || 0;
+  if (s.announcementAt <= seen) return;
+  if (lastPopupAt === s.announcementAt) return;
+  const backdropHidden = document.getElementById('modal-backdrop')?.classList.contains('hidden');
+  if (!backdropHidden) return;
+  if (isTyping()) return;
+  lastPopupAt = s.announcementAt;
+  openAnnouncementModal();
+  toast('📢 New announcement from Admin');
+}
+
 function openAdminPanel() {
   document.getElementById('app').classList.add('hidden');
   document.getElementById('auth-screen').classList.add('hidden');
@@ -802,9 +883,10 @@ function closeAdminPanel() {
 function adminTabs() {
   const isSuper = state.admin?.type === 'super';
   const d = isSuper ? ALL_DUTIES : (db.users[state.admin?.username]?.duties || {});
+  const unread = adminUnreadCount();
   const t = [{ id: 'overview', label: '📊 Overview' }];
   if (isSuper || d.moderate_posts || d.moderate_comments || d.identity_reveal) t.push({ id: 'posts', label: '📝 Moderation' });
-  if (isSuper || d.reply_inbox) t.push({ id: 'support', label: '💬 Inbox' });
+  if (isSuper || d.reply_inbox) t.push({ id: 'support', label: `💬 Inbox${unread ? ` (${unread})` : ''}` });
   if (isSuper || d.announcements || d.pause_chat) t.push({ id: 'broadcast', label: '📢 Broadcast' });
   if (isSuper || d.view_stats || d.warn_user || d.ban_user || d.mute_user) t.push({ id: 'users', label: '👭 Users' });
   if (isSuper) t.push({ id: 'admins', label: '🛡️ Admins' });
@@ -853,6 +935,7 @@ function renderAdminTab() {
 
 function tabOverview() {
   const on = onlineUsers();
+  const unread = adminUnreadCount();
   const locCount = {};
   Object.values(db.users).forEach(u => {
     const loc = (u.location || 'Unknown').trim() || 'Unknown';
@@ -862,20 +945,28 @@ function tabOverview() {
     .sort((a, b) => b[1] - a[1])
     .map(([loc, n]) => `
       <div class="online-row">
-        <div>
-          <div class="online-name">📍 ${esc(loc)}</div>
-        </div>
+        <div><div class="online-name">📍 ${esc(loc)}</div></div>
         <span class="online-pill">${n} user${n === 1 ? '' : 's'}</span>
       </div>
     `).join('') || '<div class="empty">No location data yet</div>';
 
   return `
+    <div class="adm-card" style="${unread ? 'border-color:#ff4d8d' : ''}">
+      <h3>💬 Direct Admin Inbox</h3>
+      <div class="adm-row">
+        <span>Unread messages from users</span>
+        <span class="chip ${unread ? 'alt' : ''}">${unread} unread</span>
+      </div>
+      ${unread ? `<div class="adm-actions"><button class="btn btn-xs btn-primary" onclick="adminTab='support';renderAdminPanel()">Open Inbox (${unread})</button></div>` : ''}
+    </div>
+
     <div class="adm-card">
       <h3>Platform snapshot</h3>
       <div class="stats-grid">
         <div class="stat"><b>${Object.keys(db.users).length}</b><span>Users</span></div>
         <div class="stat"><b>${db.posts.filter(p => !p.hidden).length}</b><span>Posts</span></div>
         <div class="stat"><b>${on.length}</b><span>Online</span></div>
+        <div class="stat"><b>${unread}</b><span>Unread</span></div>
       </div>
     </div>
 
@@ -893,6 +984,7 @@ function tabOverview() {
     </div>
   `;
 }
+
 function tabUsers() {
   const isSuper = state.admin.type === 'super';
   const d = isSuper ? ALL_DUTIES : (db.users[state.admin.username]?.duties || {});
@@ -984,6 +1076,7 @@ function sendAdminDM(u) {
   apiSave(['messages']);
   addNotif(u, { type: 'admin_message', text: 'New message from the admin team', from: 'admin' });
   closeModal();
+  renderAdminPanel();
   toast('Sent to ' + u);
 }
 
@@ -1058,23 +1151,53 @@ function tabSupport() {
     threads[k].push(m);
   });
 
-  return Object.keys(threads).map(u => `
-    <div class="adm-card">
-      <div style="font-weight:600;color:#ffb0cd">@${esc(u)}</div>
-      <div class="adm-comments">
-        ${threads[u].map(m => `
-          <div class="adm-comment">
-            <strong>${m.from === 'admin' ? 'Admin' : esc(u)}</strong>
-            <span class="adm-text">${esc(m.text)}</span>
+  const userKeys = Object.keys(threads).sort((a, b) => {
+    const ta = threads[a][threads[a].length - 1].createdAt || 0;
+    const tb = threads[b][threads[b].length - 1].createdAt || 0;
+    return tb - ta;
+  });
+
+  return userKeys.map(u => {
+    const list = threads[u].sort((a, b) => a.createdAt - b.createdAt);
+    const unread = list.filter(m => m.to === 'admin' && !m.read).length;
+    return `
+      <div class="adm-card" style="${unread ? 'border-color:#ff4d8d' : ''}">
+        <div class="adm-row">
+          <div style="display:flex;gap:10px;align-items:center">
+            ${avatarHTML(u, 'small')}
+            <div>
+              <div style="font-weight:600;color:#ffb0cd">
+                ${esc(db.users[u]?.displayName || u)}
+                ${unread ? `<span class="chip alt">${unread} new</span>` : ''}
+              </div>
+              <div class="adm-time">@${esc(u)} • ${esc(db.users[u]?.location || 'Unknown')}</div>
+            </div>
           </div>
-        `).join('')}
+          ${unread ? `<button class="btn btn-xs" onclick="markThreadRead('${u}')">Mark read</button>` : ''}
+        </div>
+        <div class="adm-comments">
+          ${list.map(m => `
+            <div class="adm-comment" style="${m.to === 'admin' && !m.read ? 'border-left:3px solid #ff4d8d;background:#3a1e42' : (m.from === 'admin' ? 'background:#3d2344' : '')}">
+              <strong>${m.from === 'admin' ? 'Admin' : esc(db.users[m.from]?.displayName || m.from)}</strong>
+              <span class="adm-text">${esc(m.text)}</span>
+              <span class="adm-time">${timeAgo(m.createdAt)}</span>
+            </div>
+          `).join('')}
+        </div>
+        <div class="adm-actions">
+          <input type="text" id="reply-${u}" placeholder="Reply to @${esc(u)}..." style="flex:1;min-width:140px">
+          <button class="btn btn-xs btn-primary" onclick="replyAdmin('${u}')">Reply</button>
+        </div>
       </div>
-      <div class="adm-actions">
-        <input type="text" id="reply-${u}" placeholder="Reply..." style="flex:1">
-        <button class="btn btn-xs btn-primary" onclick="replyAdmin('${u}')">Reply</button>
-      </div>
-    </div>
-  `).join('');
+    `;
+  }).join('');
+}
+
+function markThreadRead(u) {
+  db.messages.forEach(m => { if (m.from === u && m.to === 'admin') m.read = true; });
+  apiSave(['messages']);
+  renderAdminPanel();
+  toast('Marked as read');
 }
 
 function replyAdmin(u) {
@@ -1085,10 +1208,9 @@ function replyAdmin(u) {
   db.messages.forEach(m => { if (m.from === u && m.to === 'admin') m.read = true; });
   apiSave(['messages']);
   addNotif(u, { type: 'admin_message', text: 'New message from the admin team', from: 'admin' });
-  renderAdminTab();
+  renderAdminPanel();
   toast('Reply sent');
 }
-
 function tabBroadcast() {
   const s = db.settings;
   const isSuper = state.admin.type === 'super';
@@ -1096,12 +1218,13 @@ function tabBroadcast() {
   return `
     ${(isSuper || d.announcements) ? `
       <div class="adm-card">
-        <h3>📢 Announcement</h3>
-        <textarea id="announce-text">${esc(s.announcement || '')}</textarea>
+        <h3>📢 Announcement (sends real-time to all users)</h3>
+        <textarea id="announce-text" placeholder="Write announcement...">${esc(s.announcement || '')}</textarea>
         <div class="adm-actions">
-          <button class="btn btn-xs btn-primary" onclick="db.settings.announcement=document.getElementById('announce-text').value.trim();apiSave(['settings']);loadAnnouncement();renderAdminTab();toast('Sent')">Send</button>
-          <button class="btn btn-xs btn-danger" onclick="db.settings.announcement='';apiSave(['settings']);loadAnnouncement();renderAdminTab()">Clear</button>
+          <button class="btn btn-xs btn-primary" onclick="sendAnnouncementToAll()">Send to all users</button>
+          <button class="btn btn-xs btn-danger" onclick="clearAnnouncement()">Clear</button>
         </div>
+        ${s.announcementAt ? `<div class="adm-time" style="margin-top:8px">Last sent: ${timeAgo(s.announcementAt)}</div>` : ''}
       </div>` : ''}
     ${(isSuper || d.pause_chat) ? `
       <div class="adm-card">
@@ -1114,6 +1237,46 @@ function tabBroadcast() {
         </div>
       </div>` : ''}
   `;
+}
+
+function sendAnnouncementToAll() {
+  const el = document.getElementById('announce-text');
+  const text = el ? el.value.trim() : '';
+  if (!text) return toast('Write something first');
+
+  const at = now();
+  db.settings.announcement = text;
+  db.settings.announcementAt = at;
+  db.settings.announcementBy = state.admin?.username || 'admin';
+
+  // Bell notification for every registered user
+  Object.keys(db.users).forEach(u => {
+    db.notifs.unshift({
+      id: uid(),
+      user: u,
+      type: 'announcement',
+      text: '📢 New announcement: ' + text.slice(0, 70) + (text.length > 70 ? '…' : ''),
+      announcement: text,
+      announcementAt: at,
+      from: 'admin',
+      read: false,
+      createdAt: at
+    });
+  });
+
+  apiSave(['settings', 'notifs']);
+  loadAnnouncement();
+  renderAdminTab();
+  toast('Announcement sent to all users 📢');
+}
+
+function clearAnnouncement() {
+  db.settings.announcement = '';
+  db.settings.announcementAt = 0;
+  apiSave(['settings']);
+  loadAnnouncement();
+  renderAdminTab();
+  toast('Announcement cleared');
 }
 
 function tabSettings() {
@@ -1154,11 +1317,23 @@ function isTyping() {
 
 async function pollTick() {
   if (!state.user && !state.admin) return;
+
+  const prevAdminUnread = db.messages.filter(m => m.to === 'admin' && !m.read).length;
   await apiLoad();
   refreshBadges();
+  loadAnnouncement();
+
+  const newAdminUnread = db.messages.filter(m => m.to === 'admin' && !m.read).length;
+  if (state.admin && newAdminUnread > prevAdminUnread) {
+    const latest = db.messages.filter(m => m.to === 'admin' && !m.read).slice(-1)[0];
+    toast('💬 New admin message' + (latest ? ' from @' + latest.from : ''));
+  }
+
+  checkAnnouncementPopup();
 
   const snap = JSON.stringify(db.posts) + JSON.stringify(db.messages) +
-    JSON.stringify(db.notifs) + JSON.stringify(db.settings) + JSON.stringify(db.presence);
+    JSON.stringify(db.notifs) + JSON.stringify(db.settings) +
+    JSON.stringify(db.presence) + JSON.stringify(db.users);
   if (snap === lastSnap) return;
   lastSnap = snap;
 
@@ -1169,10 +1344,12 @@ async function pollTick() {
       else renderConversations();
     }
     if (state.activeSection === 'friends') renderFriends();
-    loadAnnouncement();
+    if (state.activeSection === 'profile') renderProfile();
   }
-  if (state.admin && !document.getElementById('admin-panel').classList.contains('hidden') && !isTyping()) {
-    renderAdminTab();
+
+  const panel = document.getElementById('admin-panel');
+  if (state.admin && panel && !panel.classList.contains('hidden') && !isTyping()) {
+    renderAdminPanel();
   }
 }
 
