@@ -243,3 +243,25 @@ textarea{resize:vertical;min-height:110px;line-height:1.55}
   max-width:94vw;
   padding:14px;
 }
+/* Fix Add Friend + Chat input squeezing the button off-screen */
+.add-friend input,
+.chat-input input {
+  flex: 1;
+  min-width: 0;
+  width: auto;
+}
+.add-friend .btn,
+.chat-input .btn {
+  flex: none;
+  white-space: nowrap;
+}
+.add-friend {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: var(--card);
+  padding: 12px;
+  border-radius: 16px;
+  border: 1px solid var(--line);
+  margin-bottom: 16px;
+}

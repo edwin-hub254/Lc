@@ -807,7 +807,13 @@ function renderFriends() {
       <button class="btn btn-primary btn-xs" onclick="showSection('inbox');openChat('${f}')">Message</button>
     </div>
   `).join('');
-  document.getElementById('friends-list').innerHTML = list || '<div class="empty">No friends yet</div>';
+
+  document.getElementById('friends-list').innerHTML = list ||
+    `<div class="empty">
+      No friends yet.<br>
+      <button class="btn btn-primary btn-sm" style="margin-top:12px;width:auto"
+        onclick="document.getElementById('add-friend-input').focus()">➕ Add your first friend</button>
+    </div>`;
 }
 
 function renderProfile() {
