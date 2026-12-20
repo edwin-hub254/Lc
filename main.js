@@ -34,22 +34,20 @@ const state = {
   logoTaps: 0, logoTimer: null, online: false
 };
 
-let pendingImages = [];
-let adminTab = 'overview';
-let commentDrafts = {};
-let lastSnap = '';
-let lastPopupAt = 0;
+let pendingSaveKeys = new Set();
+let dirtyKeys = new Set();
+let saveTimer = null;
 
 async function apiLoad() {
   try {
     const r = await fetch('/api/state', { cache: 'no-store' });
     if (!r.ok) throw 0;
     const d = await r.json();
-    if (d.users) db.users = d.users;
-    if (d.posts) db.posts = d.posts;
-    if (d.messages) db.messages = d.messages;
-    if (d.notifs) db.notifs = d.notifs;
-    if (d.settings) db.settings = Object.assign({}, DEFAULTS, d.settings);
+    if (d.users && !dirtyKeys.has('users')) db.users = d.users;
+    if (d.posts && !dirtyKeys.has('posts')) db.posts = d.posts;
+    if (d.messages && !dirtyKeys.has('messages')) db.messages = d.messages;
+    if (d.notifs && !dirtyKeys.has('notifs')) db.notifs = d.notifs;
+    if (d.settings && !dirtyKeys.has('settings')) db.settings = Object.assign({}, DEFAULTS, d.settings);
     if (d.presence) db.presence = d.presence;
     state.online = true;
   } catch (e) {
@@ -58,15 +56,18 @@ async function apiLoad() {
   applyTheme(db.settings.theme || 'light');
 }
 
-let pendingSaveKeys = new Set();
-let saveTimer = null;
 function apiSave(keys) {
-  (keys || ['users', 'posts', 'messages', 'notifs', 'settings']).forEach(k => pendingSaveKeys.add(k));
+  (keys || ['users', 'posts', 'messages', 'notifs', 'settings']).forEach(k => {
+    pendingSaveKeys.add(k);
+    dirtyKeys.add(k);
+  });
   clearTimeout(saveTimer);
   saveTimer = setTimeout(async () => {
-    const payload = {};
-    pendingSaveKeys.forEach(k => payload[k] = db[k]);
+    const keysToSave = Array.from(pendingSaveKeys);
     pendingSaveKeys.clear();
+    if (!keysToSave.length) return;
+    const payload = {};
+    keysToSave.forEach(k => payload[k] = db[k]);
     try {
       await fetch('/api/sync', {
         method: 'POST',
@@ -74,9 +75,11 @@ function apiSave(keys) {
         body: JSON.stringify(payload)
       });
     } catch (e) {}
-  }, 150);
+    keysToSave.forEach(k => {
+      if (!pendingSaveKeys.has(k)) dirtyKeys.delete(k);
+    });
+  }, 60);
 }
-
 function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 6); }
 function now() { return Date.now(); }
 
@@ -842,7 +845,7 @@ function sendMessage() {
   refreshBadges();
 }
 
-function sendFriendRequest(targetUsername) {
+function sendFriendRequest(targetUsername, keepModal) {
   const from = actorId();
   const target = String(targetUsername || '').trim().toLowerCase();
   if (!from) return toast('Login first');
@@ -855,9 +858,13 @@ function sendFriendRequest(targetUsername) {
   if (!me.friends) me.friends = [];
   if (!them.friendRequests) them.friendRequests = [];
 
-  if (me.friends.includes(target)) return toast('Already friends');
-  if (them.friendRequests.includes(from)) return acceptFriendRequest(target);
-
+  if (me.friends.includes(target)) {
+    if (keepModal) openUserProfile(target);
+    return toast('Already friends');
+  }
+  if (them.friendRequests.includes(from)) {
+    return acceptFriendRequest(target, keepModal);
+  }
   if (!them.friendRequests.includes(from)) {
     them.friendRequests.push(from);
     addNotif(target, {
@@ -865,14 +872,15 @@ function sendFriendRequest(targetUsername) {
       text: `👭 ${displayNameOf(from)} sent you a friend request`,
       from
     });
-    apiSave(['users']);
+    apiSave(['users', 'notifs']);
     toast('Friend request sent to @' + target);
   }
-  closeModal();
+  if (keepModal) openUserProfile(target);
+  else closeModal();
   if (state.activeSection === 'friends') renderFriends();
 }
 
-function acceptFriendRequest(fromUser) {
+function acceptFriendRequest(fromUser, keepModal) {
   const meId = actorId();
   if (!meId || !db.users[meId] || !db.users[fromUser]) return;
   const me = db.users[meId];
@@ -891,21 +899,23 @@ function acceptFriendRequest(fromUser) {
     text: `✅ ${displayNameOf(meId)} accepted your friend request`,
     from: meId
   });
-  apiSave(['users']);
+  apiSave(['users', 'notifs']);
   toast('You are now friends with @' + fromUser + ' 🌸');
-  closeModal();
-  renderFriends();
+  if (keepModal) openUserProfile(fromUser);
+  else closeModal();
+  if (state.activeSection === 'friends') renderFriends();
 }
 
-function rejectFriendRequest(fromUser) {
+function rejectFriendRequest(fromUser, keepModal) {
   const meId = actorId();
   if (!meId || !db.users[meId]) return;
   const me = db.users[meId];
   me.friendRequests = (me.friendRequests || []).filter(u => u !== fromUser);
   apiSave(['users']);
   toast('Friend request rejected');
-  closeModal();
-  renderFriends();
+  if (keepModal) openUserProfile(fromUser);
+  else closeModal();
+  if (state.activeSection === 'friends') renderFriends();
 }
 
 function addFriend() {
@@ -913,7 +923,7 @@ function addFriend() {
   if (!input) return;
   const name = input.value.trim().toLowerCase();
   if (!name) return toast('Enter a username');
-  sendFriendRequest(name);
+  sendFriendRequest(name, false);
   input.value = '';
 }
 
@@ -923,11 +933,14 @@ function renderFriends() {
   const me = db.users[meId];
   const on = onlineUsers();
   const reqs = me.friendRequests || [];
+  const sentReqs = Object.keys(db.users).filter(u =>
+    u !== meId && (db.users[u].friendRequests || []).includes(meId)
+  );
 
   const reqHTML = reqs.length ? `
     <div style="margin-bottom:14px">
       <div style="font-size:.8rem;font-weight:600;color:var(--deep);margin-bottom:8px">
-        🔔 Friend Requests (${reqs.length})
+        🔔 Incoming Friend Requests (${reqs.length})
       </div>
       ${reqs.map(u => `
         <div class="req-card">
@@ -937,9 +950,26 @@ function renderFriends() {
             <div class="req-sub">@${esc(u)} • ${esc(db.users[u]?.location || 'Unknown')}</div>
           </div>
           <div class="req-actions">
-            <button class="btn btn-xs btn-accept" onclick="acceptFriendRequest('${u}')">Accept</button>
-            <button class="btn btn-xs btn-reject" onclick="rejectFriendRequest('${u}')">Reject</button>
+            <button class="btn btn-xs btn-accept" onclick="acceptFriendRequest('${u}')">✅ ACCEPT REQUEST</button>
+            <button class="btn btn-xs btn-reject" onclick="rejectFriendRequest('${u}')">❌ Reject</button>
           </div>
+        </div>
+      `).join('')}
+    </div>` : '';
+
+  const sentHTML = sentReqs.length ? `
+    <div style="margin-bottom:14px">
+      <div style="font-size:.8rem;font-weight:600;color:var(--muted);margin-bottom:8px">
+        ⏳ Sent Requests (waiting for reply)
+      </div>
+      ${sentReqs.map(u => `
+        <div class="conv-item" onclick="openUserProfile('${u}')">
+          ${avatarHTML(u)}
+          <div class="conv-meta">
+            <div class="conv-name">${esc(displayNameOf(u))}</div>
+            <div class="conv-sub">@${esc(u)} • Waiting for approval</div>
+          </div>
+          <button class="btn btn-ghost btn-xs" disabled>⏳ REQUEST SENT</button>
         </div>
       `).join('')}
     </div>` : '';
@@ -958,9 +988,9 @@ function renderFriends() {
   `).join('');
 
   document.getElementById('friends-list').innerHTML =
-    reqHTML + (list || '<div class="empty">No friends yet.<br>Search a username above and send a request 💗</div>');
+    reqHTML + sentHTML +
+    (list || '<div class="empty">No friends yet.<br>Search a username above and send a request 💗</div>');
 }
-
 function openUserProfile(username) {
   if (!username) return;
   const viewer = actorId();
@@ -971,7 +1001,7 @@ function openUserProfile(username) {
         ${avatarHTML('admin', 'big')}
         <div class="prof-modal-name">👑 Founder / Admin</div>
         <div class="prof-modal-handle">@admin • Official Support</div>
-        <div class="prof-modal-bio">Here to keep Ladies Corner safe. Tap below to message the admin team privately.</div>
+        <div class="prof-modal-bio">Tap below to message the admin team privately.</div>
         <div class="prof-modal-actions">
           <button class="btn btn-primary btn-sm" onclick="messageAdminFromProfile()">💬 Message Admin</button>
           <button class="btn btn-ghost btn-sm" onclick="closeModal()">Close</button>
@@ -985,9 +1015,9 @@ function openUserProfile(username) {
   if (!u) return toast('User not found');
   const isMe = viewer === username;
   const viewerUser = db.users[viewer];
-  const isFriend = viewerUser?.friends?.includes(username);
-  const sentByThem = (viewerUser?.friendRequests || []).includes(username);
-  const sentByMe = (u.friendRequests || []).includes(viewer);
+  const isFriend = !!(viewerUser?.friends?.includes(username));
+  const sentByThem = !!(viewerUser?.friendRequests || []).includes(username);
+  const sentByMe = !!(u.friendRequests || []).includes(viewer);
 
   let actions = '';
   if (isMe) {
@@ -997,17 +1027,19 @@ function openUserProfile(username) {
     `;
   } else {
     let friendBtn = '';
-    if (isFriend) {
-      friendBtn = `<button class="btn btn-ghost btn-sm" disabled>✓ Friends</button>`;
+    if (viewer === 'admin') {
+      friendBtn = '';
+    } else if (isFriend) {
+      friendBtn = `<button class="btn btn-ghost btn-sm" disabled>✓ FRIENDS</button>`;
     } else if (sentByThem) {
       friendBtn = `
-        <button class="btn btn-sm btn-accept" onclick="acceptFriendRequest('${username}')">Accept</button>
-        <button class="btn btn-sm btn-reject" onclick="rejectFriendRequest('${username}')">Reject</button>
+        <button class="btn btn-sm btn-accept" onclick="acceptFriendRequest('${username}', true)">✅ ACCEPT REQUEST</button>
+        <button class="btn btn-sm btn-reject" onclick="rejectFriendRequest('${username}', true)">❌ Reject</button>
       `;
     } else if (sentByMe) {
-      friendBtn = `<button class="btn btn-ghost btn-sm" disabled>⏳ Request Sent</button>`;
+      friendBtn = `<button class="btn btn-ghost btn-sm btn-sent" disabled>⏳ REQUEST SENT</button>`;
     } else {
-      friendBtn = `<button class="btn btn-primary btn-sm" onclick="sendFriendRequest('${username}')">➕ Add Friend</button>`;
+      friendBtn = `<button class="btn btn-primary btn-sm" onclick="sendFriendRequest('${username}', true)">➕ ADD FRIEND</button>`;
     }
     actions = `
       ${friendBtn}
@@ -1692,14 +1724,20 @@ function tabSettings() {
   `;
 }
 
-function isTyping() {
+function isTypingIn(containerId) {
   const ae = document.activeElement;
   if (!ae) return false;
-  return ae.tagName === 'TEXTAREA' || (ae.tagName === 'INPUT' && !['checkbox','radio','file','button'].includes(ae.type));
+  const isField = ae.tagName === 'TEXTAREA' ||
+    (ae.tagName === 'INPUT' && !['checkbox', 'radio', 'file', 'button'].includes(ae.type));
+  if (!isField) return false;
+  if (String(ae.value || '').trim().length === 0) return false;
+  const cont = document.getElementById(containerId);
+  return !!(cont && cont.contains(ae));
 }
 
 async function pollTick() {
   if (!state.user && !state.admin) return;
+
   const prevAdminUnread = adminUnreadCount();
   await apiLoad();
   refreshBadges();
@@ -1719,22 +1757,21 @@ async function pollTick() {
   if (snap === lastSnap) return;
   lastSnap = snap;
 
-  if (!isTyping() && state.user) {
-    if (state.activeSection === 'feed') renderFeed();
+  if (state.user) {
+    if (state.activeSection === 'feed' && !isTypingIn('posts-container')) renderFeed();
     if (state.activeSection === 'inbox') {
       if (state.chatWith) renderMessages();
       else renderConversations();
     }
-    if (state.activeSection === 'friends') renderFriends();
+    if (state.activeSection === 'friends' && !isTypingIn('add-friend-input')) renderFriends();
     if (state.activeSection === 'profile') renderProfile();
   }
 
   const panel = document.getElementById('admin-panel');
-  if (state.admin && panel && !panel.classList.contains('hidden') && !isTyping()) {
+  if (state.admin && panel && !panel.classList.contains('hidden') && !isTypingIn('panel-body')) {
     renderAdminPanel();
   }
 }
-
 function boot() {
   ['logo-auth', 'logo-main'].forEach(id => {
     const el = document.getElementById(id);
@@ -1773,7 +1810,7 @@ function boot() {
     } else {
       refreshBadges();
     }
-    setInterval(pollTick, 3500);
+    setInterval(pollTick, 1000);
     setInterval(() => { if (state.user) beat(); }, 15000);
   });
 }

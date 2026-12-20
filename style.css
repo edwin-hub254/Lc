@@ -247,3 +247,11 @@ textarea{resize:vertical;min-height:110px;line-height:1.55}
   100%{box-shadow:0 0 0 0 rgba(255,77,141,0)}
 }
 @media(max-width:820px){.auth-wrap{grid-template-columns:1fr}.auth-hero{padding:34px 24px}.auth-card{padding:30px 24px}}
+/* Friend request status button */
+.btn-sent,
+button[disabled].btn-ghost {
+  opacity: .78;
+  border-style: dashed;
+  cursor: default;
+}
+.req-actions{display:flex;gap:6px;flex-wrap:wrap}
