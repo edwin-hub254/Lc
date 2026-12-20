@@ -61,17 +61,19 @@
 
       <div id="register-form" class="form-block hidden">
         <h2>Join the sisterhood</h2>
-        <p class="sub">It takes less than a minute</p>
-        <input type="text" id="reg-user" placeholder="Choose a username">
-        <input type="password" id="reg-pass" placeholder="Password">
-        <input type="text" id="reg-name" placeholder="Display name (optional)">
-        <input type="text" id="reg-location" placeholder="City / Location (required)" required>
+        <p class="sub">Use your real name and a strong password</p>
+        <input type="text" id="reg-user" placeholder="Username (e.g. jane254)">
+        <input type="text" id="reg-name" placeholder="Full Real Name (First & Last) *" required>
+        <input type="password" id="reg-pass" placeholder="Strong password *" required>
+        <p class="pass-hint">Min 8 chars • 1 uppercase • 1 lowercase • 1 number • 1 symbol</p>
+        <input type="text" id="reg-location" placeholder="City / Location (required) *" required>
         <button class="btn btn-primary btn-block" onclick="register()">Join Ladies Corner</button>
         <p class="switch">Already have an account? <span onclick="showLogin()">Login</span></p>
       </div>
     </div>
   </div>
-</div><!-- APP -->
+</div>
+<!-- APP -->
 <div id="app" class="screen hidden">
   <header class="app-header">
     <div class="brand">
@@ -97,7 +99,7 @@
     <div class="header-actions">
       <button class="icon-btn" id="theme-btn" title="Light/Dark mode">🌙</button>
       <button class="icon-btn online-btn" id="online-btn" title="Who's online">
-        <span class="online-dot"></span><span id="online-count">1</span>
+        <span class="online-dot"></span><span id="online-count">0</span>
       </button>
       <button class="icon-btn" id="bell-btn" title="Notifications">
         🔔<span id="notif-badge" class="badge hidden">0</span>
@@ -105,71 +107,75 @@
       <button class="icon-btn" id="lock-btn" title="Admin">🔒</button>
       <button class="avatar-btn" id="hdr-avatar" onclick="showSection('profile')"></button>
     </div>
-  </header><section id="feed" class="section">
-  <div id="announcement-banner" class="banner hidden"></div>
-  <div id="posts-container"></div>
-</section>
+  </header>
 
-<section id="post" class="section hidden">
-  <h2 class="sec-title">Share something</h2>
-  <div class="composer-card">
-    <textarea id="post-text" placeholder="What's on your mind, sister?"></textarea>
-    <div id="img-preview" class="img-preview"></div>
-    <label class="file-drop">
-      <input type="file" id="post-images" accept="image/*" multiple>
-      <span>📷 Add photos — max 2, auto-compressed ≤ 1 MB</span>
-    </label>
-    <label class="anon-check">
-      <input type="checkbox" id="post-anon">
-      <span>Post anonymously</span>
-    </label>
-    <button class="btn btn-primary btn-block" id="post-btn" onclick="createPost()">Post to timeline</button>
-  </div>
-</section>
+  <section id="feed" class="section">
+    <div id="announcement-banner" class="banner hidden"></div>
+    <div id="posts-container"></div>
+  </section>
 
-<section id="inbox" class="section hidden">
-  <h2 class="sec-title">Messages</h2>
-  <div id="conv-view"></div>
-  <div id="chat-view" class="hidden">
-    <div class="chat-head" id="chat-with"></div>
-    <div id="messages" class="messages"></div>
-    <div class="chat-input">
-      <input type="text" id="msg-input" placeholder="Type a message..." onkeydown="if(event.key==='Enter')sendMessage()">
-      <button class="btn btn-primary btn-sm" onclick="sendMessage()">Send</button>
+  <section id="post" class="section hidden">
+    <h2 class="sec-title">Share something</h2>
+    <div class="composer-card">
+      <textarea id="post-text" placeholder="What's on your mind, sister?"></textarea>
+      <div id="img-preview" class="img-preview"></div>
+      <label class="file-drop">
+        <input type="file" id="post-images" accept="image/*" multiple>
+        <span>📷 Add photos — max 2, auto-compressed ≤ 1 MB</span>
+      </label>
+      <label class="anon-check">
+        <input type="checkbox" id="post-anon">
+        <span>Post anonymously</span>
+      </label>
+      <button class="btn btn-primary btn-block" id="post-btn" onclick="createPost()">Post to timeline</button>
     </div>
-  </div>
-</section>
+  </section>
 
-<section id="friends" class="section hidden">
-  <h2 class="sec-title">Friends</h2>
-  <div class="add-friend">
-    <input type="text" id="add-friend-input" placeholder="Enter username to add...">
-    <button class="btn btn-primary btn-sm" onclick="addFriend()">➕ Add</button>
-  </div>
-  <div id="friends-list"></div>
-</section>
+  <section id="inbox" class="section hidden">
+    <h2 class="sec-title">Messages</h2>
+    <div id="conv-view"></div>
+    <div id="chat-view" class="hidden">
+      <div class="chat-head" id="chat-with"></div>
+      <div id="messages" class="messages"></div>
+      <div class="chat-input">
+        <input type="text" id="msg-input" placeholder="Type a message..." onkeydown="if(event.key==='Enter')sendMessage()">
+        <button class="btn btn-primary btn-sm" onclick="sendMessage()">Send</button>
+      </div>
+    </div>
+  </section>
+    <section id="friends" class="section hidden">
+    <h2 class="sec-title">Friends</h2>
+    <div class="add-friend">
+      <input type="text" id="add-friend-input" placeholder="Enter username to add...">
+      <button class="btn btn-primary btn-sm" onclick="addFriend()">➕ Add</button>
+    </div>
+    <div id="friends-list"></div>
+  </section>
 
-<section id="profile" class="section hidden">
-  <h2 class="sec-title">My Profile</h2>
-  <div class="profile-card">
-    <div id="profile-avatar"></div>
-    <div class="profile-meta">
-      <div class="profile-name" id="profile-name"></div>
-      <div class="profile-handle" id="profile-handle"></div>
-      <div class="profile-bio" id="profile-bio"></div>
-      <div class="profile-loc" id="profile-location"></div>
+  <section id="profile" class="section hidden">
+    <h2 class="sec-title">My Profile</h2>
+    <div class="profile-card">
+      <div id="profile-avatar"></div>
+      <div class="profile-meta">
+        <div class="profile-name" id="profile-name"></div>
+        <div class="profile-handle" id="profile-handle"></div>
+        <div class="profile-bio" id="profile-bio"></div>
+        <div class="profile-loc" id="profile-location"></div>
+      </div>
+      <div class="profile-stats">
+        <div class="stat"><b id="stat-posts">0</b><span>Posts</span></div>
+        <div class="stat"><b id="stat-friends">0</b><span>Friends</span></div>
+      </div>
+      <label class="file-drop small">
+        <input type="file" id="profile-upload" accept="image/*">
+        <span>🖼️ Change profile picture</span>
+      </label>
+      <button class="btn btn-primary btn-sm" style="margin-top:12px" onclick="openEditProfile()">✏️ Edit Profile</button>
+      <button class="btn btn-ghost btn-sm" style="margin-top:8px" onclick="logout()">Log out</button>
     </div>
-    <div class="profile-stats">
-      <div class="stat"><b id="stat-posts">0</b><span>Posts</span></div>
-      <div class="stat"><b id="stat-friends">0</b><span>Friends</span></div>
-    </div>
-    <label class="file-drop small">
-      <input type="file" id="profile-upload" accept="image/*">
-      <span>🖼️ Change profile picture</span>
-    </label>
-    <button class="btn btn-ghost btn-sm" style="margin-top:12px" onclick="logout()">Log out</button>
-  </div>
-</section>  <nav class="bottom-nav">
+  </section>
+
+  <nav class="bottom-nav">
     <button class="nav-item active" data-section="feed" onclick="showSection('feed')">
       <span class="nav-icon">🏠</span><span>Home</span>
     </button>
