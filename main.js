@@ -7,7 +7,8 @@ const DEFAULTS = {
   announcementAt: 0,
   maxImageMB: 1,
   maxImages: 2,
-  theme: 'light'
+  theme: 'light',
+  traffic: { day: '', views: 0, interactions: 0 }
 };
 
 const ALL_DUTIES = {
@@ -25,7 +26,8 @@ const ALL_DUTIES = {
 
 const db = {
   users: {}, posts: [], messages: [], notifs: [],
-  settings: Object.assign({}, DEFAULTS), presence: {}
+  settings: Object.assign({}, DEFAULTS),
+  presence: {}
 };
 
 const state = {
@@ -34,54 +36,110 @@ const state = {
   logoTaps: 0, logoTimer: null, online: false
 };
 
+let pendingImages = [];
+let adminTab = 'dash';
+let commentDrafts = {};
+let lastSnap = '';
+let lastPopupAt = 0;
 let pendingSaveKeys = new Set();
 let dirtyKeys = new Set();
 let saveTimer = null;
-
-async function apiLoad() {
-  try {
-    const r = await fetch('/api/state', { cache: 'no-store' });
-    if (!r.ok) throw 0;
-    const d = await r.json();
-    if (d.users && !dirtyKeys.has('users')) db.users = d.users;
-    if (d.posts && !dirtyKeys.has('posts')) db.posts = d.posts;
-    if (d.messages && !dirtyKeys.has('messages')) db.messages = d.messages;
-    if (d.notifs && !dirtyKeys.has('notifs')) db.notifs = d.notifs;
-    if (d.settings && !dirtyKeys.has('settings')) db.settings = Object.assign({}, DEFAULTS, d.settings);
-    if (d.presence) db.presence = d.presence;
-    state.online = true;
-  } catch (e) {
-    state.online = false;
-  }
-  applyTheme(db.settings.theme || 'light');
-}
-
-function apiSave(keys) {
-  (keys || ['users', 'posts', 'messages', 'notifs', 'settings']).forEach(k => {
-    pendingSaveKeys.add(k);
-    dirtyKeys.add(k);
-  });
-  clearTimeout(saveTimer);
-  saveTimer = setTimeout(async () => {
-    const keysToSave = Array.from(pendingSaveKeys);
-    pendingSaveKeys.clear();
-    if (!keysToSave.length) return;
-    const payload = {};
-    keysToSave.forEach(k => payload[k] = db[k]);
-    try {
-      await fetch('/api/sync', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
-      });
-    } catch (e) {}
-    keysToSave.forEach(k => {
-      if (!pendingSaveKeys.has(k)) dirtyKeys.delete(k);
-    });
-  }, 60);
-}
+let trafficTimer = null;
+let peopleFilter = '';
 function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 6); }
 function now() { return Date.now(); }
+
+function esc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, c => (
+    { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
+  ));
+}
+
+function timeAgo(ts) {
+  const diff = Math.floor((Date.now() - (ts || 0)) / 1000);
+  if (diff < 5) return 'just now';
+  if (diff < 60) return diff + 's ago';
+  const m = Math.floor(diff / 60);
+  if (m < 60) return m + 'm ago';
+  const h = Math.floor(m / 60);
+  if (h < 24) return h + 'h ago';
+  return Math.floor(h / 24) + 'd ago';
+}
+
+let toastT;
+function toast(msg) {
+  const t = document.getElementById('toast');
+  if (!t) return;
+  t.textContent = msg;
+  t.classList.remove('hidden');
+  clearTimeout(toastT);
+  toastT = setTimeout(() => t.classList.add('hidden'), 2400);
+}
+
+function openModal(html) {
+  document.getElementById('modal-box').innerHTML = html;
+  document.getElementById('modal-backdrop').classList.remove('hidden');
+}
+function closeModal() {
+  document.getElementById('modal-backdrop').classList.add('hidden');
+  document.getElementById('modal-box').classList.remove('img-modal');
+}
+function openLightbox(src) {
+  openModal(`
+    <div style="text-align:center">
+      <img src="${src}" alt="Full photo"
+        style="width:100%;max-height:76vh;object-fit:contain;border-radius:14px;display:block;margin:0 auto">
+      <div class="modal-actions" style="margin-top:12px">
+        <button class="btn btn-ghost" onclick="closeModal()">Close</button>
+      </div>
+    </div>
+  `);
+  document.getElementById('modal-box').classList.add('img-modal');
+}
+function injectAdminCSS() {
+  if (document.getElementById('lc-admin-compact-css')) return;
+  const st = document.createElement('style');
+  st.id = 'lc-admin-compact-css';
+  st.textContent = `
+    .dash-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin-bottom:10px}
+    .stat-tile{background:#26152b;border:1px solid #452a4d;border-radius:12px;padding:10px 12px}
+    .stat-tile b{display:block;font-size:1.25rem;color:#ffb0cd;line-height:1.1}
+    .stat-tile span{font-size:.7rem;color:#b78fc4}
+    .traffic-line{font-size:.78rem;color:#d4b8e0;background:#26152b;padding:8px 12px;border-radius:10px;margin-bottom:10px;display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px}
+    .mini-online{max-height:170px;overflow-y:auto;display:flex;flex-direction:column;gap:6px}
+    .mini-row{display:flex;align-items:center;gap:8px;background:#26152b;padding:6px 10px;border-radius:10px;font-size:.78rem}
+    .mini-row .loc{font-size:.68rem;color:#b78fc4;margin-left:auto}
+    .mini-dot{width:8px;height:8px;border-radius:50%;background:#22c55e;flex:none}
+    .loc-chips{display:flex;flex-wrap:wrap;gap:6px}
+    .loc-chip{background:#3d2344;border:1px solid #56335f;color:#f3e6f5;font-size:.72rem;padding:4px 9px;border-radius:20px}
+    .people-row{display:flex;flex-wrap:wrap;align-items:center;gap:8px;background:#26152b;border:1px solid #452a4d;border-radius:12px;padding:9px 10px;margin-bottom:7px}
+    .people-info{flex:1;min-width:150px}
+    .people-name{font-weight:600;font-size:.84rem;color:#ffb0cd}
+    .people-sub{font-size:.7rem;color:#9a76a8}
+    .duties-box{margin-top:6px;width:100%;background:#1f1025;border-radius:10px;padding:8px 10px;font-size:.74rem}
+    .duties-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:4px 10px;margin-top:6px}
+    .duties-grid label{display:flex;align-items:center;gap:6px;color:#e6d2ec;font-size:.72rem}
+    .thread-box{background:#26152b;border-radius:12px;padding:10px;margin-bottom:8px}
+    .mod-post{background:#26152b;border-radius:12px;padding:10px;margin-bottom:8px;font-size:.8rem}
+    .adm-compact-actions{display:flex;gap:5px;flex-wrap:wrap;margin-top:6px}
+    .adm-compact-actions .btn{padding:4px 9px;font-size:.7rem;border-radius:9px;background:#3d2344;border:1px solid #56335f;color:#f3e6f5}
+    .adm-compact-actions .btn-primary{background:linear-gradient(135deg,#ff4d8d,#c9184a);border-color:transparent;color:#fff}
+    .adm-compact-actions .btn-danger{background:#4a1c26;border-color:#7a2b3a;color:#ff9daa}
+  `;
+  document.head.appendChild(st);
+}
+
+function applyTheme(theme) {
+  document.documentElement.setAttribute('data-theme', theme === 'dark' ? 'dark' : 'light');
+  const b = document.getElementById('theme-btn');
+  if (b) b.textContent = theme === 'dark' ? '☀️' : '🌙';
+  db.settings.theme = theme;
+}
+function toggleTheme() {
+  const next = db.settings.theme === 'dark' ? 'light' : 'dark';
+  applyTheme(next);
+  apiSave(['settings']);
+}
 
 function saveSession(username) {
   try { localStorage.setItem('lc_session_user', username); } catch (e) {}
@@ -103,22 +161,166 @@ function clearSession() {
   try { sessionStorage.removeItem('lc_session_user'); } catch (e) {}
   document.cookie = 'lc_session_user=; path=/; max-age=0; SameSite=Lax';
 }
+async function apiLoad() {
+  try {
+    const r = await fetch('/api/state', { cache: 'no-store' });
+    if (!r.ok) throw 0;
+    const d = await r.json();
+    if (d.users && !dirtyKeys.has('users')) db.users = d.users;
+    if (d.posts && !dirtyKeys.has('posts')) db.posts = Array.isArray(d.posts) ? d.posts : [];
+    if (d.messages && !dirtyKeys.has('messages')) db.messages = Array.isArray(d.messages) ? d.messages : [];
+    if (d.notifs && !dirtyKeys.has('notifs')) db.notifs = Array.isArray(d.notifs) ? d.notifs : [];
+    if (d.settings && !dirtyKeys.has('settings')) {
+      db.settings = Object.assign({}, DEFAULTS, d.settings, {
+        traffic: Object.assign({ day: '', views: 0, interactions: 0 }, d.settings.traffic || {})
+      });
+    }
+    if (d.presence && typeof d.presence === 'object') {
+      Object.keys(d.presence).forEach(u => {
+        if (!db.presence[u] || d.presence[u] > db.presence[u]) db.presence[u] = d.presence[u];
+      });
+    }
+    state.online = true;
+  } catch (e) {
+    state.online = false;
+  }
+  applyTheme(db.settings.theme || 'light');
+}
 
+async function flushSave() {
+  clearTimeout(saveTimer);
+  if (!pendingSaveKeys.size) return;
+  const keys = Array.from(pendingSaveKeys);
+  pendingSaveKeys.clear();
+  const payload = {};
+  keys.forEach(k => payload[k] = db[k]);
+  try {
+    await fetch('/api/sync', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+  } catch (e) {}
+  keys.forEach(k => { if (!pendingSaveKeys.has(k)) dirtyKeys.delete(k); });
+}
+
+function apiSave(keys, immediate) {
+  (keys || ['users', 'posts', 'messages', 'notifs', 'settings']).forEach(k => {
+    pendingSaveKeys.add(k);
+    dirtyKeys.add(k);
+  });
+  if (immediate) {
+    flushSave();
+  } else {
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(flushSave, 45);
+  }
+}
+function todayKey() {
+  const d = new Date();
+  return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+}
+
+function trackTraffic(type) {
+  const t = Object.assign({ day: todayKey(), views: 0, interactions: 0 }, db.settings.traffic || {});
+  if (t.day !== todayKey()) { t.day = todayKey(); t.views = 0; t.interactions = 0; }
+  if (type === 'view') t.views = (t.views || 0) + 1;
+  else t.interactions = (t.interactions || 0) + 1;
+  db.settings.traffic = t;
+  if (!trafficTimer) {
+    trafficTimer = setTimeout(() => { trafficTimer = null; apiSave(['settings']); }, 1800);
+  }
+}
+
+function onlineUsers() {
+  const cutoff = now() - 45000;
+  const list = [];
+  if (state.admin && db.presence['admin'] && db.presence['admin'] > cutoff) list.push('admin');
+  Object.keys(db.presence || {}).forEach(u => {
+    if (u === 'admin') return;
+    if (db.presence[u] > cutoff && db.users[u] && !db.users[u].banned) list.push(u);
+  });
+  return list;
+}
+
+function activeTodayCount() {
+  const start = new Date(); start.setHours(0, 0, 0, 0);
+  return Object.values(db.users).filter(u => (u.lastActive || 0) >= start.getTime()).length;
+}
+
+function adminUnreadCount() {
+  if (!Array.isArray(db.messages)) return 0;
+  return db.messages.filter(m => m.to === 'admin' && !m.read).length;
+}
+
+function refreshBadges() {
+  const oc = document.getElementById('online-count');
+  if (oc) oc.textContent = onlineUsers().length;
+
+  const nb = state.user ? db.notifs.filter(n => n.user === state.user && !n.read).length : 0;
+  const bell = document.getElementById('notif-badge');
+  if (bell) { bell.textContent = nb; bell.classList.toggle('hidden', nb === 0); }
+
+  const mb = state.user ? db.messages.filter(m => m.to === state.user && !m.read).length : 0;
+  const cb = document.getElementById('chat-badge');
+  if (cb) { cb.textContent = mb; cb.classList.toggle('hidden', mb === 0); }
+}
+
+function beat() {
+  const target = state.user || (state.admin ? 'admin' : null);
+  if (!target) return;
+  db.presence[target] = now();
+  fetch('/api/ping', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ user: target })
+  }).then(r => r.json()).then(d => {
+    if (d && d.presence) {
+      Object.keys(d.presence).forEach(u => {
+        if (!db.presence[u] || d.presence[u] > db.presence[u]) db.presence[u] = d.presence[u];
+      });
+    }
+    refreshBadges();
+    if (state.admin && adminTab === 'dash' && !isTypingIn('panel-body')) renderAdminTab();
+  }).catch(() => {});
+  refreshBadges();
+}
+
+function showOnline() {
+  const on = onlineUsers();
+  const rows = on.map(u => {
+    const name = u === 'admin' ? '👑 Founder / Admin' : displayNameOf(u);
+    const loc = u === 'admin' ? 'Ladies Corner HQ' : (db.users[u]?.location || 'Unknown');
+    const secs = Math.floor((now() - (db.presence[u] || now())) / 1000);
+    return `
+      <div class="online-row">
+        ${avatarHTML(u, 'small')}
+        <div>
+          <div class="online-name">${esc(name)}</div>
+          <div class="online-sub">${u === 'admin' ? '' : '@' + esc(u) + ' • '}📍 ${esc(loc)} • active ${secs}s ago</div>
+        </div>
+        <span class="online-pill">Online</span>
+      </div>
+    `;
+  }).join('') || '<div class="empty">No one is online right now</div>';
+
+  openModal(`
+    <h3>Who's online</h3>
+    <p class="modal-sub">${on.length} active right now • real-time</p>
+    ${rows}
+    <div class="modal-actions"><button class="btn btn-ghost" onclick="closeModal()">Close</button></div>
+  `);
+}
 function isValidRealName(name) {
   const n = String(name || '').trim();
   if (n.length < 4 || n.length > 60) return false;
   if (!/^[A-Za-z\u00C0-\u024F' -]+$/.test(n)) return false;
-  const parts = n.split(/\s+/).filter(Boolean);
-  return parts.length >= 2;
+  return n.split(/\s+/).filter(Boolean).length >= 2;
 }
 
 function isStrongPassword(pass) {
   const p = String(pass || '');
-  return p.length >= 8 &&
-    /[a-z]/.test(p) &&
-    /[A-Z]/.test(p) &&
-    /[0-9]/.test(p) &&
-    /[^A-Za-z0-9]/.test(p);
+  return p.length >= 8 && /[a-z]/.test(p) && /[A-Z]/.test(p) && /[0-9]/.test(p) && /[^A-Za-z0-9]/.test(p);
 }
 
 function actorId() {
@@ -134,129 +336,19 @@ function displayNameOf(u) {
   return db.users[u]?.displayName || u;
 }
 
-function esc(s) {
-  return String(s == null ? '' : s).replace(/[&<>"']/g, c => (
-    { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
-  ));
-}
-
-function timeAgo(ts) {
-  const s = Math.floor((Date.now() - ts) / 1000);
-  if (s < 60) return 'just now';
-  const m = Math.floor(s / 60);
-  if (m < 60) return m + 'm ago';
-  const h = Math.floor(m / 60);
-  if (h < 24) return h + 'h ago';
-  return Math.floor(h / 24) + 'd ago';
-}
-
-let toastT;
-function toast(msg) {
-  const t = document.getElementById('toast');
-  if (!t) return;
-  t.textContent = msg;
-  t.classList.remove('hidden');
-  clearTimeout(toastT);
-  toastT = setTimeout(() => t.classList.add('hidden'), 2600);
-}
-
-function openModal(html) {
-  document.getElementById('modal-box').innerHTML = html;
-  document.getElementById('modal-backdrop').classList.remove('hidden');
-}
-function closeModal() {
-  document.getElementById('modal-backdrop').classList.add('hidden');
-  document.getElementById('modal-box').classList.remove('img-modal');
-}
-
-function openLightbox(src) {
-  openModal(`
-    <div style="text-align:center">
-      <img src="${src}" alt="Full photo"
-        style="width:100%;max-height:76vh;object-fit:contain;border-radius:14px;display:block;margin:0 auto">
-      <div class="modal-actions" style="margin-top:12px">
-        <button class="btn btn-ghost" onclick="closeModal()">Close</button>
-      </div>
-    </div>
-  `);
-  document.getElementById('modal-box').classList.add('img-modal');
-}
-
 function avatarHTML(username, size) {
   const cls = 'avatar ' + (size || '');
-  if (username === 'admin') {
+  const uname = String(username || '?');
+  if (uname === 'admin') {
     return `<div class="${cls} avatar-fallback" style="background:linear-gradient(135deg,#7b2d6b,#c9184a)">🛡️</div>`;
   }
-  const u = db.users[username];
+  const u = db.users ? db.users[uname] : null;
   if (u && u.avatar) return `<img class="${cls}" src="${u.avatar}" alt="">`;
-  const name = u ? (u.displayName || username) : username;
+  const name = String(u ? (u.displayName || uname) : uname);
   const colors = ['#ff4d8d','#c9184a','#b983ff','#7b2d6b','#f2b880','#ff8fb1'];
-  const c = colors[(username || '').length % colors.length];
+  const c = colors[uname.length % colors.length];
   return `<div class="${cls} avatar-fallback" style="background:${c}">${esc(name.slice(0,2).toUpperCase())}</div>`;
 }
-
-function applyTheme(theme) {
-  document.documentElement.setAttribute('data-theme', theme === 'dark' ? 'dark' : 'light');
-  const b = document.getElementById('theme-btn');
-  if (b) b.textContent = theme === 'dark' ? '☀️' : '🌙';
-  db.settings.theme = theme;
-}
-
-function toggleTheme() {
-  const next = db.settings.theme === 'dark' ? 'light' : 'dark';
-  applyTheme(next);
-  apiSave(['settings']);
-}
-
-function onlineUsers() {
-  const cutoff = now() - 45000;
-  return Object.keys(db.presence).filter(u => db.presence[u] > cutoff);
-}
-
-function adminUnreadCount() {
-  return db.messages.filter(m => m.to === 'admin' && !m.read).length;
-}
-
-function refreshBadges() {
-  const oc = document.getElementById('online-count');
-  if (oc) oc.textContent = onlineUsers().length;
-
-  const nb = state.user ? db.notifs.filter(n => n.user === state.user && !n.read).length : 0;
-  const bell = document.getElementById('notif-badge');
-  if (bell) {
-    bell.textContent = nb;
-    bell.classList.toggle('hidden', nb === 0);
-  }
-
-  const mb = state.user ? db.messages.filter(m => m.to === state.user && !m.read).length : 0;
-  const cb = document.getElementById('chat-badge');
-  if (cb) {
-    cb.textContent = mb;
-    cb.classList.toggle('hidden', mb === 0);
-  }
-}
-
-function showOnline() {
-  const on = onlineUsers();
-  const rows = on.map(u => `
-    <div class="online-row">
-      ${avatarHTML(u, 'small')}
-      <div>
-        <div class="online-name">${esc(displayNameOf(u))}</div>
-        <div class="online-sub">@${esc(u)} • ${esc(db.users[u]?.location || 'Unknown')}</div>
-      </div>
-      <span class="online-pill">Online</span>
-    </div>
-  `).join('') || '<div class="empty">No one is online right now</div>';
-
-  openModal(`
-    <h3>Who's online</h3>
-    <p class="modal-sub">${on.length} active now</p>
-    ${rows}
-    <div class="modal-actions"><button class="btn btn-ghost" onclick="closeModal()">Close</button></div>
-  `);
-}
-
 function showRegister() {
   document.getElementById('login-form').classList.add('hidden');
   document.getElementById('register-form').classList.remove('hidden');
@@ -272,15 +364,9 @@ function register() {
   const pass = document.getElementById('reg-pass').value;
   const location = document.getElementById('reg-location').value.trim();
 
-  if (!username || !/^[a-z0-9_.]{3,20}$/.test(username)) {
-    return toast('Username: 3–20 chars, letters/numbers/_/.');
-  }
-  if (!isValidRealName(displayName)) {
-    return toast('Enter your real full name (First & Last, letters only)');
-  }
-  if (!isStrongPassword(pass)) {
-    return toast('Password needs 8+ chars, uppercase, lowercase, number & symbol');
-  }
+  if (!/^[a-z0-9_.]{3,20}$/.test(username)) return toast('Username: 3–20 chars, letters/numbers/_/.');
+  if (!isValidRealName(displayName)) return toast('Enter real full name (First & Last, letters only)');
+  if (!isStrongPassword(pass)) return toast('Password needs 8+ chars, uppercase, lowercase, number & symbol');
   if (!location) return toast('Please enter your city / location');
   if (db.users[username]) return toast('Username already taken');
 
@@ -292,7 +378,8 @@ function register() {
     muted: false, banned: false,
     createdAt: now(), lastActive: now()
   };
-  apiSave(['users']);
+  trackTraffic('interaction');
+  apiSave(['users', 'settings'], true);
   toast('Welcome to Ladies Corner 🌸');
   showLogin();
   document.getElementById('login-user').value = username;
@@ -312,27 +399,28 @@ function login() {
   state.user = username;
   saveSession(username);
   u.lastActive = now();
-  apiSave(['users']);
+  trackTraffic('interaction');
+  apiSave(['users', 'settings'], true);
 
   enterApp();
-  setTimeout(checkAnnouncementPopup, 600);
 }
 
 function enterApp() {
   document.getElementById('auth-screen').classList.add('hidden');
   document.getElementById('app').classList.remove('hidden');
   renderHeaderAvatar();
+  trackTraffic('view');
   showSection('feed');
   loadAnnouncement();
   beat();
   refreshBadges();
-  setTimeout(checkAnnouncementPopup, 600);
+  setTimeout(checkAnnouncementPopup, 500);
 }
 
 function logout() {
   if (state.user) {
     delete db.presence[state.user];
-    apiSave(['presence']);
+    apiSave(['presence'], true);
   }
   state.user = null;
   state.chatWith = null;
@@ -342,24 +430,17 @@ function logout() {
   document.getElementById('login-pass').value = '';
 }
 
-function beat() {
-  if (!state.user) return;
-  db.presence[state.user] = now();
-  fetch('/api/ping', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ user: state.user })
-  }).catch(() => {});
-  refreshBadges();
+function renderHeaderAvatar() {
+  const el = document.getElementById('hdr-avatar');
+  if (el && state.user) el.innerHTML = avatarHTML(state.user, '');
 }
 
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden && state.user) {
+  if (!document.hidden && (state.user || state.admin)) {
     beat();
     pollTick();
   }
 });
-
 function onLogoTap(e) {
   if (e) e.preventDefault();
   state.logoTaps++;
@@ -389,12 +470,11 @@ function superLogin() {
   const u = (document.getElementById('super-user').value || '').trim();
   const p = document.getElementById('super-pass').value || '';
   const s = db.settings;
-  const okUser = u.toLowerCase() === String(s.superUser || DEFAULTS.superUser).toLowerCase();
-  const okPass = p === String(s.superPass || DEFAULTS.superPass);
-  if (!okUser || !okPass) return toast('Invalid founder credentials');
-
+  if (u.toLowerCase() !== String(s.superUser || DEFAULTS.superUser).toLowerCase() || p !== String(s.superPass || DEFAULTS.superPass)) {
+    return toast('Invalid founder credentials');
+  }
   state.admin = { type: 'super', username: s.superUser };
-  adminTab = 'overview';
+  adminTab = 'dash';
   closeModal();
   openAdminPanel();
 }
@@ -420,32 +500,28 @@ function adminLogin() {
 
   if (u === String(s.superUser).toLowerCase() && p === s.superPass) {
     state.admin = { type: 'super', username: s.superUser };
-    adminTab = 'overview';
+    adminTab = 'dash';
     closeModal();
     return openAdminPanel();
   }
-
   const target = db.users[u];
   if (target && target.role === 'admin' && target.password === p) {
     state.admin = { type: 'admin', username: u };
-    adminTab = 'overview';
+    adminTab = 'dash';
     closeModal();
     return openAdminPanel();
   }
-
   if (p === s.adminPass) {
     const firstAdmin = Object.keys(db.users).find(x => db.users[x].role === 'admin');
     if (firstAdmin) {
       state.admin = { type: 'admin', username: firstAdmin };
-      adminTab = 'overview';
+      adminTab = 'dash';
       closeModal();
       return openAdminPanel();
     }
   }
-
   toast('Not an admin account');
 }
-
 function showSection(id) {
   state.activeSection = id;
   document.querySelectorAll('.section').forEach(s => s.classList.add('hidden'));
@@ -454,16 +530,12 @@ function showSection(id) {
   document.querySelectorAll('.nav-item').forEach(b => {
     b.classList.toggle('active', b.dataset.section === id);
   });
+  trackTraffic('view');
   if (id === 'feed') renderFeed();
   if (id === 'inbox') renderConversations();
   if (id === 'friends') renderFriends();
   if (id === 'profile') renderProfile();
   window.scrollTo(0, 0);
-}
-
-function renderHeaderAvatar() {
-  const el = document.getElementById('hdr-avatar');
-  if (el && state.user) el.innerHTML = avatarHTML(state.user, '');
 }
 
 function compressImage(file, maxBytes) {
@@ -529,7 +601,8 @@ function createPost() {
     images: pendingImages.slice(), createdAt: now(),
     likes: [], comments: [], hidden: false
   });
-  apiSave(['posts']);
+  trackTraffic('interaction');
+  apiSave(['posts', 'settings'], true);
   document.getElementById('post-text').value = '';
   document.getElementById('post-anon').checked = false;
   pendingImages = [];
@@ -538,6 +611,18 @@ function createPost() {
   showSection('feed');
 }
 
+function onProfileUpload(e) {
+  const f = e.target.files[0];
+  if (!f) return;
+  compressImage(f, 1024 * 1024).then(url => {
+    db.users[state.user].avatar = url;
+    apiSave(['users'], true);
+    renderProfile();
+    renderHeaderAvatar();
+    toast('Profile picture updated 🌸');
+  }).catch(() => toast('Image error'));
+  e.target.value = '';
+}
 function isAdminNow() {
   if (state.admin) return true;
   return !!(state.user && db.users[state.user]?.role === 'admin');
@@ -554,7 +639,7 @@ function canRevealNow() {
 function renderFeed() {
   const c = document.getElementById('posts-container');
   if (!c) return;
-  const list = db.posts.filter(p => !p.hidden);
+  const list = (Array.isArray(db.posts) ? db.posts : []).filter(p => !p.hidden);
   if (!list.length) {
     c.innerHTML = '<div class="empty">No posts yet.<br>Be the first sister to share 💗</div>';
     return;
@@ -572,35 +657,37 @@ function refreshPost(id) {
 
 function renderPost(p) {
   const viewer = actorId();
-  const authorName = p.anonymous ? 'Anonymous Sister' : displayNameOf(p.author);
-  const likes = p.likes || [];
-  const comments = p.comments || [];
+  const authorId = p.author || 'admin';
+  const authorName = p.anonymous ? 'Anonymous Sister' : displayNameOf(authorId);
+  const likes = Array.isArray(p.likes) ? p.likes : [];
+  const comments = Array.isArray(p.comments) ? p.comments : [];
+  const images = Array.isArray(p.images) ? p.images : [];
   const liked = viewer && likes.includes(viewer);
-  const open = !!state.openComments[p.id];
+  const open = !!(state.openComments && state.openComments[p.id]);
   const canReveal = canRevealNow();
-  const canDelete = (p.author === viewer && viewer) || isAdminNow();
+  const canDelete = (authorId === viewer && viewer) || isAdminNow();
 
   return `
     <article class="post-card" data-post="${p.id}">
       <div class="post-head">
         <div class="post-who ${p.anonymous ? '' : 'clickable'}"
-          ${p.anonymous ? '' : `onclick="openUserProfile('${p.author}')"`}>
+          ${p.anonymous ? '' : `onclick="openUserProfile('${authorId}')"`}>
           ${p.anonymous
             ? `<div class="avatar avatar-fallback" style="background:#b983ff">?</div>`
-            : avatarHTML(p.author)}
+            : avatarHTML(authorId)}
           <div>
             <div class="post-name">
               ${esc(authorName)}
               ${p.anonymous ? '<span class="chip alt">anonymous</span>' : ''}
-              ${p.anonymous && canReveal ? `<span class="chip">real: @${esc(p.author)}</span>` : ''}
+              ${p.anonymous && canReveal ? `<span class="chip">real: @${esc(authorId)}</span>` : ''}
             </div>
-            <div class="post-time">${timeAgo(p.createdAt)}</div>
+            <div class="post-time">${timeAgo(p.createdAt || now())}</div>
           </div>
         </div>
         ${canDelete ? `<button class="icon-ghost" onclick="event.stopPropagation();deletePost('${p.id}')">🗑️</button>` : ''}
       </div>
       ${p.text ? `<div class="post-text">${esc(p.text)}</div>` : ''}
-      ${p.images?.length ? `<div class="post-images">${p.images.map(i => `<img src="${i}" onclick="openLightbox(this.src)">`).join('')}</div>` : ''}
+      ${images.length ? `<div class="post-images">${images.map(i => `<img src="${i}" onclick="openLightbox(this.src)">`).join('')}</div>` : ''}
       <div class="post-actions">
         <button class="act ${liked ? 'on' : ''}" onclick="toggleLike('${p.id}')">${liked ? '❤️' : '🤍'} ${likes.length}</button>
         <button class="act" onclick="state.openComments['${p.id}']=!state.openComments['${p.id}'];refreshPost('${p.id}')">💬 ${comments.length}</button>
@@ -609,10 +696,9 @@ function renderPost(p) {
     </article>
   `;
 }
-
 function renderComments(p) {
   const canReveal = canRevealNow();
-  const list = (p.comments || []).map(c => `
+  const list = (Array.isArray(p.comments) ? p.comments : []).map(c => `
     <div class="comment">
       <div onclick="${c.anonymous ? '' : `openUserProfile('${c.author}')`}" style="cursor:pointer">
         ${c.anonymous ? `<div class="avatar small avatar-fallback" style="background:#b983ff">?</div>` : avatarHTML(c.author, 'small')}
@@ -650,6 +736,7 @@ function renderComments(p) {
     </div>
   `;
 }
+
 function addComment(postId, el) {
   const user = actorId();
   if (!user) return toast('Login first');
@@ -664,30 +751,19 @@ function addComment(postId, el) {
 
   const p = db.posts.find(x => x.id === postId);
   if (!p) return;
-  if (!p.comments) p.comments = [];
+  if (!Array.isArray(p.comments)) p.comments = [];
   p.comments.push({ id: uid(), author: user, anonymous: anon, text, createdAt: now() });
   delete commentDrafts[postId];
 
   const actor = anon ? 'Someone' : displayNameOf(user);
   if (p.author !== user) {
-    addNotif(p.author, {
-      type: 'comment',
-      text: `${actor} commented on your post`,
-      postId: p.id,
-      from: user
-    });
+    addNotif(p.author, { type: 'comment', text: `${actor} commented on your post`, postId: p.id, from: user });
   }
-  const prev = new Set(
-    p.comments.slice(0, -1).map(c => c.author).filter(a => a !== user && a !== p.author)
-  );
-  prev.forEach(a => addNotif(a, {
-    type: 'reply',
-    text: `${actor} replied on a post you commented on`,
-    postId: p.id,
-    from: user
-  }));
+  const prev = new Set(p.comments.slice(0, -1).map(c => c.author).filter(a => a !== user && a !== p.author));
+  prev.forEach(a => addNotif(a, { type: 'reply', text: `${actor} replied on a post you commented on`, postId: p.id, from: user }));
 
-  apiSave(['posts', 'notifs']);
+  trackTraffic('interaction');
+  apiSave(['posts', 'notifs', 'settings'], true);
   refreshPost(postId);
   toast(anon ? 'Replied anonymously 🌸' : 'Reply posted 🌸');
 }
@@ -697,17 +773,18 @@ function toggleLike(id) {
   if (!user) return;
   const p = db.posts.find(x => x.id === id);
   if (!p) return;
-  if (!p.likes) p.likes = [];
+  if (!Array.isArray(p.likes)) p.likes = [];
   const i = p.likes.indexOf(user);
   if (i >= 0) p.likes.splice(i, 1);
   else p.likes.push(user);
-  apiSave(['posts']);
+  trackTraffic('interaction');
+  apiSave(['posts', 'settings'], true);
   refreshPost(id);
 }
 
 function deletePost(id) {
   db.posts = db.posts.filter(p => p.id !== id);
-  apiSave(['posts']);
+  apiSave(['posts'], true);
   if (!document.getElementById('admin-panel').classList.contains('hidden')) renderAdminTab();
   else renderFeed();
 }
@@ -716,11 +793,10 @@ function deleteComment(postId, commentId) {
   const p = db.posts.find(x => x.id === postId);
   if (!p) return;
   p.comments = (p.comments || []).filter(c => c.id !== commentId);
-  apiSave(['posts']);
+  apiSave(['posts'], true);
   if (!document.getElementById('admin-panel').classList.contains('hidden')) renderAdminTab();
   else refreshPost(postId);
 }
-
 function addNotif(username, payload) {
   if (!username || username === actorId()) return;
   db.notifs.unshift(Object.assign({ id: uid(), user: username, read: false, createdAt: now() }, payload));
@@ -728,6 +804,7 @@ function addNotif(username, payload) {
 }
 
 function openNotifications() {
+  if (!state.user) return;
   const mine = db.notifs.filter(n => n.user === state.user);
   db.notifs.forEach(n => { if (n.user === state.user) n.read = true; });
   apiSave(['notifs']);
@@ -762,18 +839,118 @@ function openNotif(id) {
   if (n.type === 'friend_request' || n.type === 'friend_accept') {
     showSection('friends');
     renderFriends();
-    if (n.from) openUserProfile(n.from);
+    if (n.from && db.users[n.from]) openUserProfile(n.from);
     return;
   }
   if (n.type === 'message' || n.type === 'admin_message') {
     showSection('inbox');
     openChat(n.from === 'admin' ? 'admin' : n.from);
-  } else if (n.postId) {
+    return;
+  }
+  if (n.type === 'warning') {
+    openModal(`<h3>⚠️ Admin Warning</h3><p class="modal-sub">${esc(n.text)}</p>
+      <div class="modal-actions"><button class="btn btn-primary" onclick="closeModal()">OK</button></div>`);
+    return;
+  }
+  if (n.postId) {
     state.openComments[n.postId] = true;
     showSection('feed');
   }
 }
+function loadAnnouncement() {
+  const b = document.getElementById('announcement-banner');
+  if (!b) return;
+  const s = db.settings;
+  if (!s.announcement) {
+    b.innerHTML = '';
+    b.classList.add('hidden');
+    b.classList.remove('attn');
+    return;
+  }
+  const seen = state.user ? (db.users[state.user]?.lastAnnouncementAt || 0) : 0;
+  const unread = state.user && (s.announcementAt || 0) > seen;
+  const short = s.announcement.length > 85 ? s.announcement.slice(0, 85) + '…' : s.announcement;
+  b.innerHTML = `<span>📢 ${esc(short)}</span>
+    <button class="btn btn-xs btn-primary" onclick="event.stopPropagation();openAnnouncementModal()">${unread ? 'Read' : 'View'}</button>`;
+  b.onclick = () => openAnnouncementModal();
+  b.classList.remove('hidden');
+  b.classList.toggle('attn', !!unread);
+}
 
+function openAnnouncementModal(textOverride, atOverride) {
+  const text = textOverride || db.settings.announcement;
+  if (!text) return;
+  const at = atOverride || db.settings.announcementAt;
+  openModal(`
+    <h3>📢 Announcement from Admin</h3>
+    <p class="modal-sub">${at ? timeAgo(at) : 'Important update'}</p>
+    <div style="font-size:.95rem;line-height:1.7;white-space:pre-wrap;background:var(--cream);padding:14px;border-radius:14px;max-height:50vh;overflow-y:auto">${esc(text)}</div>
+    <div class="modal-actions" style="margin-top:14px">
+      <button class="btn btn-primary" onclick="markAnnouncementRead()">I've read it ✓</button>
+    </div>
+  `);
+}
+
+function markAnnouncementRead() {
+  if (state.user && db.users[state.user]) {
+    db.users[state.user].lastAnnouncementAt = db.settings.announcementAt || now();
+    apiSave(['users']);
+  }
+  let changed = false;
+  db.notifs.forEach(n => {
+    if (n.user === state.user && n.type === 'announcement' && !n.read) { n.read = true; changed = true; }
+  });
+  if (changed) apiSave(['notifs']);
+  refreshBadges();
+  loadAnnouncement();
+  closeModal();
+  toast('Announcement marked as read');
+}
+
+function checkAnnouncementPopup() {
+  if (!state.user || !db.users[state.user]) return;
+  const s = db.settings;
+  if (!s.announcement || !s.announcementAt) return;
+  const seen = db.users[state.user].lastAnnouncementAt || 0;
+  if (s.announcementAt <= seen || lastPopupAt === s.announcementAt) return;
+  const backdropHidden = document.getElementById('modal-backdrop')?.classList.contains('hidden');
+  if (!backdropHidden || isTypingIn('app')) return;
+  lastPopupAt = s.announcementAt;
+  openAnnouncementModal();
+  toast('📢 New announcement from Admin');
+}
+
+function sendAnnouncementToAll() {
+  const el = document.getElementById('dash-announce') || document.getElementById('announce-text');
+  const text = el ? el.value.trim() : '';
+  if (!text) return toast('Write something first');
+  const at = now();
+  db.settings.announcement = text;
+  db.settings.announcementAt = at;
+  db.settings.announcementBy = state.admin?.username || 'admin';
+
+  Object.keys(db.users).forEach(u => {
+    db.notifs.unshift({
+      id: uid(), user: u, type: 'announcement',
+      text: '📢 New announcement: ' + text.slice(0, 70) + (text.length > 70 ? '…' : ''),
+      announcement: text, announcementAt: at,
+      from: 'admin', read: false, createdAt: at
+    });
+  });
+  apiSave(['settings', 'notifs'], true);
+  loadAnnouncement();
+  renderAdminTab();
+  toast('Announcement sent to all users 📢');
+}
+
+function clearAnnouncement() {
+  db.settings.announcement = '';
+  db.settings.announcementAt = 0;
+  apiSave(['settings'], true);
+  loadAnnouncement();
+  renderAdminTab();
+  toast('Announcement cleared');
+}
 function renderConversations() {
   const my = state.user;
   const partners = {};
@@ -825,8 +1002,9 @@ function openChat(partner) {
       <div class="chat-sub">${partner === 'admin' ? '🛡️ Moderators' : '@' + esc(partner)}</div>
     </div>
   `;
-  db.messages.forEach(m => { if (m.to === state.user && m.from === partner) m.read = true; });
-  apiSave(['messages']);
+  let changed = false;
+  db.messages.forEach(m => { if (m.to === state.user && m.from === partner && !m.read) { m.read = true; changed = true; } });
+  if (changed) apiSave(['messages'], true);
   renderMessages();
   refreshBadges();
 }
@@ -851,31 +1029,32 @@ function sendMessage() {
   if (!state.chatWith) return;
   if (db.users[state.user]?.muted) return toast('You are muted by admin');
   const input = document.getElementById('msg-input');
-  const text = input.value.trim();
+  const text = input ? input.value.trim() : '';
   if (!text) return;
 
   db.messages.push({ id: uid(), from: state.user, to: state.chatWith, text, createdAt: now(), read: false });
-  apiSave(['messages']);
   input.value = '';
+
   if (state.chatWith !== 'admin') {
     addNotif(state.chatWith, { type: 'message', text: `New message from ${displayNameOf(state.user)}`, from: state.user });
   }
+  trackTraffic('interaction');
+  apiSave(['messages', 'notifs', 'settings'], true);
   renderMessages();
   refreshBadges();
 }
-
 function sendFriendRequest(targetUsername, keepModal) {
   const from = actorId();
   const target = String(targetUsername || '').trim().toLowerCase();
-  if (!from) return toast('Login first');
+  if (!from || state.admin) return toast('Login as a user to add friends');
   if (from === 'admin') return toast('Admin can message users directly');
   if (!target || target === from) return toast('Invalid username');
   if (!db.users[target]) return toast('User not found');
 
   const me = db.users[from];
   const them = db.users[target];
-  if (!me.friends) me.friends = [];
-  if (!them.friendRequests) them.friendRequests = [];
+  if (!Array.isArray(me.friends)) me.friends = [];
+  if (!Array.isArray(them.friendRequests)) them.friendRequests = [];
 
   if (me.friends.includes(target)) {
     if (keepModal) openUserProfile(target);
@@ -884,16 +1063,16 @@ function sendFriendRequest(targetUsername, keepModal) {
   if (them.friendRequests.includes(from)) {
     return acceptFriendRequest(target, keepModal);
   }
-  if (!them.friendRequests.includes(from)) {
-    them.friendRequests.push(from);
-    addNotif(target, {
-      type: 'friend_request',
-      text: `👭 ${displayNameOf(from)} sent you a friend request`,
-      from
-    });
-    apiSave(['users', 'notifs']);
-    toast('Friend request sent to @' + target);
-  }
+  them.friendRequests.push(from);
+  addNotif(target, {
+    type: 'friend_request',
+    text: `👭 ${displayNameOf(from)} sent you a friend request`,
+    from
+  });
+  trackTraffic('interaction');
+  apiSave(['users', 'notifs', 'settings'], true);
+  toast('Friend request sent to @' + target);
+
   if (keepModal) openUserProfile(target);
   else closeModal();
   if (state.activeSection === 'friends') renderFriends();
@@ -904,12 +1083,11 @@ function acceptFriendRequest(fromUser, keepModal) {
   if (!meId || !db.users[meId] || !db.users[fromUser]) return;
   const me = db.users[meId];
   const them = db.users[fromUser];
+  if (!Array.isArray(me.friends)) me.friends = [];
+  if (!Array.isArray(them.friends)) them.friends = [];
 
-  if (!me.friends) me.friends = [];
-  if (!them.friends) them.friends = [];
   if (!me.friends.includes(fromUser)) me.friends.push(fromUser);
   if (!them.friends.includes(meId)) them.friends.push(meId);
-
   me.friendRequests = (me.friendRequests || []).filter(u => u !== fromUser);
   them.friendRequests = (them.friendRequests || []).filter(u => u !== meId);
 
@@ -918,7 +1096,8 @@ function acceptFriendRequest(fromUser, keepModal) {
     text: `✅ ${displayNameOf(meId)} accepted your friend request`,
     from: meId
   });
-  apiSave(['users', 'notifs']);
+  trackTraffic('interaction');
+  apiSave(['users', 'notifs', 'settings'], true);
   toast('You are now friends with @' + fromUser + ' 🌸');
   if (keepModal) openUserProfile(fromUser);
   else closeModal();
@@ -930,7 +1109,7 @@ function rejectFriendRequest(fromUser, keepModal) {
   if (!meId || !db.users[meId]) return;
   const me = db.users[meId];
   me.friendRequests = (me.friendRequests || []).filter(u => u !== fromUser);
-  apiSave(['users']);
+  apiSave(['users'], true);
   toast('Friend request rejected');
   if (keepModal) openUserProfile(fromUser);
   else closeModal();
@@ -979,14 +1158,14 @@ function renderFriends() {
   const sentHTML = sentReqs.length ? `
     <div style="margin-bottom:14px">
       <div style="font-size:.8rem;font-weight:600;color:var(--muted);margin-bottom:8px">
-        ⏳ Sent Requests (waiting for reply)
+        ⏳ Sent Requests
       </div>
       ${sentReqs.map(u => `
         <div class="conv-item" onclick="openUserProfile('${u}')">
           ${avatarHTML(u)}
           <div class="conv-meta">
             <div class="conv-name">${esc(displayNameOf(u))}</div>
-            <div class="conv-sub">@${esc(u)} • Waiting for approval</div>
+            <div class="conv-sub">@${esc(u)} • Waiting for reply</div>
           </div>
           <button class="btn btn-ghost btn-xs" disabled>⏳ REQUEST SENT</button>
         </div>
@@ -1007,8 +1186,7 @@ function renderFriends() {
   `).join('');
 
   document.getElementById('friends-list').innerHTML =
-    reqHTML + sentHTML +
-    (list || '<div class="empty">No friends yet.<br>Search a username above and send a request 💗</div>');
+    reqHTML + sentHTML + (list || '<div class="empty">No friends yet.<br>Search a username above and send a request 💗</div>');
 }
 function openUserProfile(username) {
   if (!username) return;
@@ -1046,7 +1224,7 @@ function openUserProfile(username) {
     `;
   } else {
     let friendBtn = '';
-    if (viewer === 'admin') {
+    if (state.admin || viewer === 'admin') {
       friendBtn = '';
     } else if (isFriend) {
       friendBtn = `<button class="btn btn-ghost btn-sm" disabled>✓ FRIENDS</button>`;
@@ -1090,7 +1268,7 @@ function messageFromProfile(username) {
 
 function messageAdminFromProfile() {
   closeModal();
-  if (state.admin) { adminTab = 'support'; renderAdminPanel(); }
+  if (state.admin) { adminTab = 'mod'; renderAdminPanel(); }
   else { showSection('inbox'); openChat('admin'); }
 }
 
@@ -1105,19 +1283,6 @@ function renderProfile() {
   document.getElementById('profile-location').textContent = me.location ? '📍 ' + me.location : '';
   document.getElementById('stat-posts').textContent = posts.length;
   document.getElementById('stat-friends').textContent = (me.friends || []).length;
-}
-
-function onProfileUpload(e) {
-  const f = e.target.files[0];
-  if (!f) return;
-  compressImage(f, 1024 * 1024).then(url => {
-    db.users[state.user].avatar = url;
-    apiSave(['users']);
-    renderProfile();
-    renderHeaderAvatar();
-    toast('Profile picture updated 🌸');
-  }).catch(() => toast('Image error'));
-  e.target.value = '';
 }
 
 function openEditProfile() {
@@ -1150,9 +1315,7 @@ function saveProfileEdits() {
 
   if (!isValidRealName(name)) return toast('Enter real full name (First & Last)');
   if (!loc) return toast('Location is required');
-  if (pass && !isStrongPassword(pass)) {
-    return toast('Password needs 8+ chars, uppercase, lowercase, number & symbol');
-  }
+  if (pass && !isStrongPassword(pass)) return toast('Password needs 8+ chars, uppercase, lowercase, number & symbol');
 
   me.displayName = name;
   me.realName = name;
@@ -1160,116 +1323,17 @@ function saveProfileEdits() {
   me.bio = bio;
   if (pass) me.password = pass;
 
-  apiSave(['users']);
+  apiSave(['users'], true);
   closeModal();
   renderProfile();
   renderHeaderAvatar();
   toast('Profile updated 🌸');
 }
-
-function loadAnnouncement() {
-  const b = document.getElementById('announcement-banner');
-  if (!b) return;
-  const s = db.settings;
-  if (!s.announcement) {
-    b.innerHTML = '';
-    b.classList.add('hidden');
-    b.classList.remove('attn');
-    return;
-  }
-  const seen = state.user ? (db.users[state.user]?.lastAnnouncementAt || 0) : 0;
-  const unread = state.user && (s.announcementAt || 0) > seen;
-  const short = s.announcement.length > 85 ? s.announcement.slice(0, 85) + '…' : s.announcement;
-  b.innerHTML = `<span>📢 ${esc(short)}</span>
-    <button class="btn btn-xs btn-primary" onclick="event.stopPropagation();openAnnouncementModal()">${unread ? 'Read' : 'View'}</button>`;
-  b.onclick = () => openAnnouncementModal();
-  b.classList.remove('hidden');
-  b.classList.toggle('attn', !!unread);
-}
-
-function openAnnouncementModal(textOverride, atOverride) {
-  const text = textOverride || db.settings.announcement;
-  if (!text) return;
-  const at = atOverride || db.settings.announcementAt;
-  openModal(`
-    <h3>📢 Announcement from Admin</h3>
-    <p class="modal-sub">${at ? timeAgo(at) : 'Important update'}</p>
-    <div style="font-size:.95rem;line-height:1.7;white-space:pre-wrap;background:var(--cream);padding:14px;border-radius:14px;max-height:50vh;overflow-y:auto">${esc(text)}</div>
-    <div class="modal-actions" style="margin-top:14px">
-      <button class="btn btn-primary" onclick="markAnnouncementRead()">I've read it ✓</button>
-    </div>
-  `);
-}
-
-function markAnnouncementRead() {
-  if (state.user && db.users[state.user]) {
-    db.users[state.user].lastAnnouncementAt = db.settings.announcementAt || now();
-    apiSave(['users']);
-  }
-  let changed = false;
-  db.notifs.forEach(n => {
-    if (n.user === state.user && n.type === 'announcement' && !n.read) {
-      n.read = true;
-      changed = true;
-    }
-  });
-  if (changed) apiSave(['notifs']);
-  refreshBadges();
-  loadAnnouncement();
-  closeModal();
-  toast('Announcement marked as read');
-}
-
-function checkAnnouncementPopup() {
-  if (!state.user || !db.users[state.user]) return;
-  const s = db.settings;
-  if (!s.announcement || !s.announcementAt) return;
-  const seen = db.users[state.user].lastAnnouncementAt || 0;
-  if (s.announcementAt <= seen) return;
-  if (lastPopupAt === s.announcementAt) return;
-  const backdropHidden = document.getElementById('modal-backdrop')?.classList.contains('hidden');
-  if (!backdropHidden || isTyping()) return;
-  lastPopupAt = s.announcementAt;
-  openAnnouncementModal();
-  toast('📢 New announcement from Admin');
-}
-
-function sendAnnouncementToAll() {
-  const el = document.getElementById('announce-text');
-  const text = el ? el.value.trim() : '';
-  if (!text) return toast('Write something first');
-  const at = now();
-  db.settings.announcement = text;
-  db.settings.announcementAt = at;
-  db.settings.announcementBy = state.admin?.username || 'admin';
-
-  Object.keys(db.users).forEach(u => {
-    db.notifs.unshift({
-      id: uid(), user: u, type: 'announcement',
-      text: '📢 New announcement: ' + text.slice(0, 70) + (text.length > 70 ? '…' : ''),
-      announcement: text, announcementAt: at,
-      from: 'admin', read: false, createdAt: at
-    });
-  });
-  apiSave(['settings', 'notifs']);
-  loadAnnouncement();
-  renderAdminTab();
-  toast('Announcement sent to all users 📢');
-}
-
-function clearAnnouncement() {
-  db.settings.announcement = '';
-  db.settings.announcementAt = 0;
-  apiSave(['settings']);
-  loadAnnouncement();
-  renderAdminTab();
-  toast('Announcement cleared');
-}
-
 function openAdminPanel() {
   document.getElementById('app').classList.add('hidden');
   document.getElementById('auth-screen').classList.add('hidden');
   document.getElementById('admin-panel').classList.remove('hidden');
+  beat();
   renderAdminPanel();
 }
 
@@ -1286,32 +1350,34 @@ function closeAdminPanel() {
 
 function adminTabs() {
   const isSuper = state.admin?.type === 'super';
-  const d = isSuper ? ALL_DUTIES : (db.users[state.admin?.username]?.duties || {});
+  const u = state.admin?.username;
+  const d = isSuper ? ALL_DUTIES : (db.users[u]?.duties || {});
   const unread = adminUnreadCount();
-  const t = [
-    { id: 'overview', label: '📊 Overview' },
-    { id: 'live', label: '📱 Live Timeline' }
+  const tabs = [
+    { id: 'dash', label: '📊 Dashboard' },
+    { id: 'live', label: '📱 Live Feed' }
   ];
-  if (isSuper || d.moderate_posts || d.moderate_comments || d.identity_reveal) t.push({ id: 'posts', label: '📝 Moderation' });
-  if (isSuper || d.reply_inbox) t.push({ id: 'support', label: `💬 Inbox${unread ? ` (${unread})` : ''}` });
-  if (isSuper || d.announcements || d.pause_chat) t.push({ id: 'broadcast', label: '📢 Broadcast' });
-  if (isSuper || d.view_stats || d.warn_user || d.ban_user || d.mute_user) t.push({ id: 'users', label: '👭 Users' });
-  if (isSuper) t.push({ id: 'admins', label: '🛡️ Admins' });
-  if (isSuper) t.push({ id: 'settings', label: '⚙️ Settings' });
-  return t;
+  if (isSuper || d.view_stats || d.warn_user || d.ban_user || d.mute_user) {
+    tabs.push({ id: 'people', label: '👥 People' });
+  }
+  if (isSuper || d.moderate_posts || d.moderate_comments || d.identity_reveal || d.reply_inbox || d.announcements || d.pause_chat) {
+    tabs.push({ id: 'mod', label: `🛡️ Mod & Inbox${unread ? ` (${unread})` : ''}` });
+  }
+  if (isSuper) tabs.push({ id: 'settings', label: '⚙️ Settings' });
+  return tabs;
 }
 
 function renderAdminPanel() {
   if (!state.admin) return;
   const tabs = adminTabs();
-  if (!tabs.find(x => x.id === adminTab)) adminTab = 'overview';
+  if (!tabs.find(x => x.id === adminTab)) adminTab = 'dash';
   const isSuper = state.admin.type === 'super';
 
   document.getElementById('admin-panel').innerHTML = `
     <div class="panel-top">
       <div>
         <div class="panel-title">${isSuper ? '👑 Founder Panel' : '🛡️ Admin Panel'}</div>
-        <div class="panel-user">${isSuper ? 'Super Admin' : esc(state.admin.username)}</div>
+        <div class="panel-user">${isSuper ? 'Super Admin' : esc(state.admin.username)} • ${onlineUsers().length} online</div>
       </div>
       <button class="btn btn-sm" style="background:#3d2344;border:1px solid #56335f;color:#f3e6f5" onclick="closeAdminPanel()">Exit</button>
     </div>
@@ -1331,70 +1397,114 @@ function renderAdminTab() {
   }
   const el = document.getElementById('panel-body');
   if (!el) return;
-  if (adminTab === 'overview') el.innerHTML = tabOverview();
-  else if (adminTab === 'live') el.innerHTML = tabLive();
-  else if (adminTab === 'users') el.innerHTML = tabUsers();
-  else if (adminTab === 'admins') el.innerHTML = tabAdmins();
-  else if (adminTab === 'posts') el.innerHTML = tabModeration();
-  else if (adminTab === 'support') el.innerHTML = tabSupport();
-  else if (adminTab === 'broadcast') el.innerHTML = tabBroadcast();
-  else if (adminTab === 'settings') el.innerHTML = tabSettings();
+  try {
+    if (adminTab === 'dash') el.innerHTML = tabDash();
+    else if (adminTab === 'live') el.innerHTML = tabLive();
+    else if (adminTab === 'people') el.innerHTML = tabPeople();
+    else if (adminTab === 'mod') el.innerHTML = tabMod();
+    else if (adminTab === 'settings') el.innerHTML = tabSettings();
+    else el.innerHTML = tabDash();
+  } catch (err) {
+    el.innerHTML = `<div class="adm-card"><h3>⚠️ Panel error</h3><div class="adm-text">${esc(err.message)}</div></div>`;
+  }
 }
-
-function tabOverview() {
-  const on = onlineUsers();
+function tabDash() {
+  const isSuper = state.admin.type === 'super';
+  const d = isSuper ? ALL_DUTIES : (db.users[state.admin.username]?.duties || {});
+  const canStats = isSuper || d.view_stats;
   const unread = adminUnreadCount();
+  const on = onlineUsers();
+  const traffic = Object.assign({ day: todayKey(), views: 0, interactions: 0 }, db.settings.traffic || {});
+  const tr = traffic.day === todayKey() ? traffic : { views: 0, interactions: 0 };
+
   const locCount = {};
   Object.values(db.users).forEach(u => {
     const loc = (u.location || 'Unknown').trim() || 'Unknown';
     locCount[loc] = (locCount[loc] || 0) + 1;
   });
-  const locRows = Object.entries(locCount)
-    .sort((a, b) => b[1] - a[1])
-    .map(([loc, n]) => `
-      <div class="online-row">
-        <div><div class="online-name">📍 ${esc(loc)}</div></div>
-        <span class="online-pill">${n} user${n === 1 ? '' : 's'}</span>
+  const topLoc = Object.entries(locCount).sort((a, b) => b[1] - a[1]).slice(0, 8);
+
+  const onlineRows = on.map(u => {
+    const loc = u === 'admin' ? 'Ladies Corner HQ' : (db.users[u]?.location || 'Unknown');
+    const name = u === 'admin' ? '👑 Founder / Admin' : displayNameOf(u);
+    return `
+      <div class="mini-row">
+        <span class="mini-dot"></span>
+        <span>${esc(name)}</span>
+        <span class="loc">📍 ${esc(loc)}</span>
       </div>
-    `).join('') || '<div class="empty">No location data yet</div>';
+    `;
+  }).join('') || '<div class="empty" style="padding:10px">No users online right now</div>';
+
+  const canAnnounce = isSuper || d.announcements;
+  const canPause = isSuper || d.pause_chat;
 
   return `
-    <div class="adm-card" style="${unread ? 'border-color:#ff4d8d' : ''}">
-      <h3>💬 Direct Admin Inbox</h3>
-      <div class="adm-row">
-        <span>Unread messages from users</span>
-        <span class="chip ${unread ? 'alt' : ''}">${unread} unread</span>
-      </div>
-      ${unread ? `<div class="adm-actions"><button class="btn btn-xs btn-primary" onclick="adminTab='support';renderAdminPanel()">Open Inbox (${unread})</button></div>` : ''}
-    </div>
+    ${unread ? `
+      <div class="adm-card" style="border-color:#ff4d8d">
+        <div class="adm-row">
+          <span>💬 <strong>${unread} unread admin message${unread === 1 ? '' : 's'}</strong></span>
+          <button class="btn btn-xs btn-primary" onclick="adminTab='mod';renderAdminPanel()">Open Inbox</button>
+        </div>
+      </div>` : ''}
 
-    <div class="adm-card">
-      <h3>Platform snapshot</h3>
-      <div class="stats-grid">
-        <div class="stat"><b>${Object.keys(db.users).length}</b><span>Users</span></div>
-        <div class="stat"><b>${db.posts.filter(p => !p.hidden).length}</b><span>Posts</span></div>
-        <div class="stat"><b>${on.length}</b><span>Online</span></div>
+    ${canStats ? `
+      <div class="dash-grid">
+        <div class="stat-tile"><b>${on.length}</b><span>Online now</span></div>
+        <div class="stat-tile"><b>${Object.keys(db.users).length}</b><span>Total users</span></div>
+        <div class="stat-tile"><b>${activeTodayCount()}</b><span>Active today</span></div>
+        <div class="stat-tile"><b>${db.posts.filter(p => !p.hidden).length}</b><span>Posts</span></div>
       </div>
-    </div>
 
-    <div class="adm-card">
-      <h3>Location stats (all registered users)</h3>
-      ${locRows}
-    </div>
-
-    <div class="adm-card">
-      <h3>Chat status</h3>
-      <div class="adm-row">
-        <span>Chatting is</span>
-        <span class="chip ${db.settings.chatPaused ? 'alt' : ''}">${db.settings.chatPaused ? 'PAUSED' : 'ACTIVE'}</span>
+      <div class="traffic-line">
+        <span>📈 Traffic today: <strong>${tr.views}</strong> views</span>
+        <span>⚡ <strong>${tr.interactions}</strong> interactions</span>
+        <span>💬 <strong>${db.messages.length}</strong> msgs</span>
       </div>
-    </div>
+
+      <div class="adm-card">
+        <h3>🟢 Online now (${on.length}) — real-time</h3>
+        <div class="mini-online">${onlineRows}</div>
+      </div>
+
+      <div class="adm-card">
+        <h3>📍 Top user locations</h3>
+        <div class="loc-chips">
+          ${topLoc.map(([loc, n]) => `<span class="loc-chip">${esc(loc)}: <strong>${n}</strong></span>`).join('') || '<span class="loc-chip">No data</span>'}
+        </div>
+      </div>
+    ` : ''}
+
+    ${canAnnounce ? `
+      <div class="adm-card">
+        <h3>📢 Quick Announcement</h3>
+        <textarea id="dash-announce" placeholder="Write announcement to notify all users...">${esc(db.settings.announcement || '')}</textarea>
+        <div class="adm-actions">
+          <button class="btn btn-xs btn-primary" onclick="sendAnnouncementToAll()">Send to all</button>
+          <button class="btn btn-xs btn-danger" onclick="clearAnnouncement()">Clear</button>
+        </div>
+        ${db.settings.announcementAt ? `<div class="adm-time" style="margin-top:6px">Last sent: ${timeAgo(db.settings.announcementAt)}</div>` : ''}
+      </div>` : ''}
+
+    ${canPause ? `
+      <div class="adm-card">
+        <div class="adm-row">
+          <span>🛑 Chatting: <strong>${db.settings.chatPaused ? 'PAUSED' : 'ACTIVE'}</strong></span>
+          <button class="btn btn-xs btn-primary" onclick="db.settings.chatPaused=!db.settings.chatPaused;apiSave(['settings'],true);renderAdminTab()">
+            ${db.settings.chatPaused ? 'Resume' : 'Pause'}
+          </button>
+        </div>
+      </div>` : ''}
   `;
 }
-
 function tabLive() {
-  const posts = db.posts.filter(p => !p.hidden);
+  const posts = (Array.isArray(db.posts) ? db.posts : []).filter(p => !p.hidden);
   const unread = adminUnreadCount();
+  let feedHTML = '<div class="empty">No posts yet</div>';
+  if (posts.length) {
+    try { feedHTML = posts.map(renderPost).join(''); }
+    catch (err) { feedHTML = `<div class="empty">Could not render feed: ${esc(err.message)}</div>`; }
+  }
   return `
     <div class="adm-card">
       <h3>👑 Post as Founder / Admin</h3>
@@ -1404,18 +1514,14 @@ function tabLive() {
       </div>
     </div>
 
-    <div class="adm-card">
-      <h3>💬 Direct Admin Messages ${unread ? `<span class="chip alt">${unread} new</span>` : ''}</h3>
-      <div class="adm-actions">
-        <button class="btn btn-xs btn-primary" onclick="adminTab='support';renderAdminPanel()">Open Admin Inbox</button>
-      </div>
-    </div>
+    ${unread ? `<div class="adm-card" style="border-color:#ff4d8d">
+      <div class="adm-row"><span>💬 ${unread} unread admin message(s)</span>
+      <button class="btn btn-xs btn-primary" onclick="adminTab='mod';renderAdminPanel()">Open Inbox</button></div>
+    </div>` : ''}
 
     <div class="adm-card">
-      <h3>Timeline (${posts.length}) — interact live</h3>
-      <div id="admin-live-feed">
-        ${posts.length ? posts.map(renderPost).join('') : '<div class="empty">No posts yet</div>'}
-      </div>
+      <h3>📱 Live Timeline (${posts.length})</h3>
+      <div id="admin-live-feed">${feedHTML}</div>
     </div>
   `;
 }
@@ -1424,79 +1530,143 @@ function createAdminPost() {
   const el = document.getElementById('admin-post-text');
   const text = el ? el.value.trim() : '';
   if (!text) return toast('Write something first');
+  const author = state.admin?.type === 'super' ? 'admin' : (state.admin?.username || 'admin');
+
   db.posts.unshift({
-    id: uid(), author: 'admin', anonymous: false, text,
+    id: uid(), author, anonymous: false, text,
     images: [], createdAt: now(), likes: [], comments: [], hidden: false
   });
-  apiSave(['posts']);
-  toast('Posted to timeline as Founder/Admin 👑');
+  trackTraffic('interaction');
+  apiSave(['posts', 'settings'], true);
+  if (el) el.value = '';
+  toast('Posted to timeline 👑');
   renderAdminTab();
 }
+function tabPeople() {
+  return `
+    <div class="adm-card">
+      <input type="text" id="people-search" value="${esc(peopleFilter)}"
+        placeholder="Search by name, @username or location..."
+        oninput="peopleFilter=this.value;renderPeopleList()">
+    </div>
+    <div id="people-list">${renderPeopleListHTML()}</div>
+  `;
+}
 
-function tabUsers() {
-  const isSuper = state.admin.type === 'super';
-  const d = isSuper ? ALL_DUTIES : (db.users[state.admin.username]?.duties || {});
+function renderPeopleList() {
+  const el = document.getElementById('people-list');
+  if (el) el.innerHTML = renderPeopleListHTML();
+}
+
+function renderPeopleListHTML() {
+  const isSuper = state.admin?.type === 'super';
+  const d = isSuper ? ALL_DUTIES : (db.users[state.admin?.username]?.duties || {});
   const on = onlineUsers();
+  const q = peopleFilter.trim().toLowerCase();
 
-  return Object.keys(db.users).map(u => {
+  const users = Object.keys(db.users).filter(u => {
+    if (!q) return true;
+    const usr = db.users[u];
+    return u.includes(q) ||
+      String(usr.displayName || '').toLowerCase().includes(q) ||
+      String(usr.location || '').toLowerCase().includes(q);
+  });
+
+  if (!users.length) return '<div class="empty">No matching users</div>';
+
+  return users.map(u => {
     const user = db.users[u];
+    const online = on.includes(u);
+    const dutyKeys = Object.keys(ALL_DUTIES);
+
+    const dutiesHTML = (isSuper && user.role === 'admin') ? `
+      <details class="duties-box">
+        <summary style="cursor:pointer;color:#ffb0cd">🛡️ Assign duties (${dutyKeys.filter(k => user.duties?.[k]).length})</summary>
+        <div class="duties-grid">
+          ${dutyKeys.map(k => `
+            <label>
+              <input type="checkbox" ${user.duties?.[k] ? 'checked' : ''}
+                onchange="toggleDuty('${u}','${k}',this.checked)">
+              <span>${ALL_DUTIES[k]}</span>
+            </label>
+          `).join('')}
+        </div>
+      </details>
+    ` : '';
+
     return `
-      <div class="adm-card">
-        <div class="adm-row">
-          <div style="display:flex;gap:10px;align-items:center">
-            ${avatarHTML(u, 'small')}
-            <div>
-              <div style="font-weight:600;color:#ffb0cd">
-                ${esc(user.displayName || u)}
-                ${user.role === 'admin' ? '<span class="chip alt">admin</span>' : ''}
-                ${user.banned ? '<span class="chip muted">banned</span>' : ''}
-                ${user.muted ? '<span class="chip muted">muted</span>' : ''}
-              </div>
-              <div class="adm-time">@${esc(u)} • ${esc(user.location || 'Unknown')} ${on.includes(u) ? '• 🟢' : ''}</div>
+      <div class="people-row">
+        <div onclick="openUserProfile('${u}')" style="display:flex;gap:8px;align-items:center;cursor:pointer">
+          ${avatarHTML(u, 'small')}
+          <div class="people-info">
+            <div class="people-name">
+              ${esc(user.displayName || u)}
+              ${user.role === 'admin' ? '<span class="chip alt">admin</span>' : ''}
+              ${user.banned ? '<span class="chip muted">banned</span>' : ''}
+              ${user.muted ? '<span class="chip muted">muted</span>' : ''}
             </div>
+            <div class="people-sub">@${esc(u)} • 📍 ${esc(user.location || 'Unknown')} ${online ? '• 🟢 online' : ''}</div>
           </div>
         </div>
-        <div class="adm-actions">
-          ${isSuper ? `<button class="btn btn-xs" onclick="promoteUser('${u}')">${user.role === 'admin' ? 'Demote' : 'Promote to admin'}</button>` : ''}
-          ${(isSuper || d.warn_user) ? `<button class="btn btn-xs" onclick="warnUser('${u}')">Warn</button>` : ''}
-          ${(isSuper || d.ban_user) ? `<button class="btn btn-xs" onclick="toggleBan('${u}')">${user.banned ? 'Unban' : 'Ban'}</button>` : ''}
-          ${(isSuper || d.mute_user) ? `<button class="btn btn-xs" onclick="toggleMute('${u}')">${user.muted ? 'Unmute' : 'Mute'}</button>` : ''}
-          ${(isSuper || d.reply_inbox) ? `<button class="btn btn-xs" onclick="messageUser('${u}')">Message</button>` : ''}
-          ${isSuper ? `<button class="btn btn-xs btn-danger" onclick="deleteAccount('${u}')">Delete</button>` : ''}
+        <div class="adm-compact-actions">
+          ${isSuper ? `<button class="btn" onclick="promoteUser('${u}')">${user.role === 'admin' ? 'Demote' : 'Make Admin'}</button>` : ''}
+          ${(isSuper || d.reply_inbox) ? `<button class="btn" onclick="messageUser('${u}')">Msg</button>` : ''}
+          ${(isSuper || d.warn_user) ? `<button class="btn" onclick="warnUser('${u}')">Warn</button>` : ''}
+          ${(isSuper || d.mute_user) ? `<button class="btn" onclick="toggleMute('${u}')">${user.muted ? 'Unmute' : 'Mute'}</button>` : ''}
+          ${(isSuper || d.ban_user) ? `<button class="btn btn-danger" onclick="toggleBan('${u}')">${user.banned ? 'Unban' : 'Ban'}</button>` : ''}
+          ${isSuper ? `<button class="btn btn-danger" onclick="deleteAccount('${u}')">Del</button>` : ''}
         </div>
+        ${dutiesHTML}
       </div>
     `;
   }).join('');
 }
 
+function toggleDuty(u, duty, on) {
+  if (state.admin?.type !== 'super') return;
+  if (!db.users[u]) return;
+  if (!db.users[u].duties) db.users[u].duties = {};
+  db.users[u].duties[duty] = on;
+  apiSave(['users'], true);
+  toast((on ? 'Enabled' : 'Disabled') + ' • ' + ALL_DUTIES[duty]);
+}
 function promoteUser(u) {
   if (state.admin?.type !== 'super') return toast('Super Admin only');
   const user = db.users[u];
   if (!user) return;
   if (user.role === 'admin') {
     user.role = 'user'; user.duties = {};
-    toast(u + ' demoted');
+    toast(u + ' demoted to user');
   } else {
     user.role = 'admin';
     user.duties = { moderate_posts: true, moderate_comments: true, reply_inbox: true, view_stats: true };
     toast(u + ' promoted to admin 🛡️');
   }
-  apiSave(['users']);
-  renderAdminPanel();
+  apiSave(['users'], true);
+  renderAdminTab();
 }
 
 function toggleBan(u) {
   db.users[u].banned = !db.users[u].banned;
-  apiSave(['users']);
+  apiSave(['users'], true);
   renderAdminTab();
   toast(db.users[u].banned ? u + ' banned' : u + ' unbanned');
 }
 
 function toggleMute(u) {
   db.users[u].muted = !db.users[u].muted;
-  apiSave(['users']);
+  apiSave(['users'], true);
   renderAdminTab();
   toast(db.users[u].muted ? u + ' muted' : u + ' unmuted');
+}
+
+function deleteAccount(u) {
+  if (state.admin?.type !== 'super') return toast('Super Admin only');
+  delete db.users[u];
+  Object.values(db.users).forEach(x => x.friends = (x.friends || []).filter(f => f !== u));
+  apiSave(['users'], true);
+  renderAdminTab();
+  toast('Account deleted');
 }
 
 function warnUser(u) {
@@ -1515,17 +1685,9 @@ function sendWarning(u) {
   const text = el ? el.value.trim() : '';
   if (!text) return toast('Write a warning first');
   addNotif(u, { type: 'warning', text: '⚠️ Admin warning: ' + text, from: 'admin' });
+  apiSave(['notifs'], true);
   closeModal();
   toast('Warning sent to ' + u);
-}
-
-function deleteAccount(u) {
-  if (state.admin?.type !== 'super') return toast('Super Admin only');
-  delete db.users[u];
-  Object.values(db.users).forEach(x => x.friends = (x.friends || []).filter(f => f !== u));
-  apiSave(['users']);
-  renderAdminPanel();
-  toast('Account deleted');
 }
 
 function messageUser(u) {
@@ -1544,130 +1706,121 @@ function sendAdminDM(u) {
   const text = el ? el.value.trim() : '';
   if (!text) return;
   db.messages.push({ id: uid(), from: 'admin', to: u, text, createdAt: now(), read: false });
-  apiSave(['messages']);
   addNotif(u, { type: 'admin_message', text: 'New message from the admin team', from: 'admin' });
+  apiSave(['messages', 'notifs'], true);
   closeModal();
-  renderAdminPanel();
+  renderAdminTab();
   toast('Sent to ' + u);
 }
-
-function tabAdmins() {
-  const admins = Object.keys(db.users).filter(u => db.users[u].role === 'admin');
-  if (!admins.length) return '<div class="adm-card"><h3>No admins yet</h3><p class="adm-text">Promote a user in the Users tab.</p></div>';
-  const dutyKeys = Object.keys(ALL_DUTIES);
-
-  return admins.map(u => `
-    <div class="adm-card">
-      <div class="adm-row">
-        <div style="display:flex;gap:10px;align-items:center">
-          ${avatarHTML(u, 'small')}
-          <div>
-            <div style="font-weight:600;color:#ffb0cd">${esc(db.users[u].displayName || u)}</div>
-            <div class="adm-time">@${esc(u)}</div>
-          </div>
-        </div>
-        <button class="btn btn-xs btn-danger" onclick="promoteUser('${u}')">Remove admin</button>
-      </div>
-      <div style="margin-top:10px">
-        ${dutyKeys.map(k => `
-          <label class="duty">
-            <input type="checkbox" ${db.users[u].duties?.[k] ? 'checked' : ''}
-              onchange="db.users['${u}'].duties=db.users['${u}'].duties||{};db.users['${u}'].duties['${k}']=this.checked;apiSave(['users'])">
-            <span>${ALL_DUTIES[k]}</span>
-          </label>
-        `).join('')}
-      </div>
-    </div>
-  `).join('');
-}
-
-function tabModeration() {
-  if (!db.posts.length) return '<div class="adm-card"><h3>No posts yet</h3></div>';
+function tabMod() {
   const isSuper = state.admin.type === 'super';
   const d = isSuper ? ALL_DUTIES : (db.users[state.admin.username]?.duties || {});
+  const canInbox = isSuper || d.reply_inbox;
+  const canMod = isSuper || d.moderate_posts || d.moderate_comments || d.identity_reveal;
   const reveal = isSuper || d.identity_reveal;
 
-  return db.posts.map(p => `
-    <div class="adm-card">
-      <div class="adm-row">
-        <div style="display:flex;gap:10px;align-items:center">
-          ${avatarHTML(p.author, 'small')}
-          <div>
-            <div style="font-weight:600;color:#ffb0cd">
-              ${p.anonymous ? 'Anonymous' : esc(displayNameOf(p.author))}
-              ${p.hidden ? '<span class="chip muted">hidden</span>' : ''}
-            </div>
-            <div class="adm-time">${timeAgo(p.createdAt)}</div>
-          </div>
-        </div>
-        ${reveal && p.anonymous ? `<span class="chip">real: @${esc(p.author)}</span>` : ''}
-      </div>
-      ${p.text ? `<div class="adm-text">${esc(p.text)}</div>` : ''}
-      <div class="adm-actions">
-        <button class="btn btn-xs" onclick="const x=db.posts.find(z=>z.id==='${p.id}');x.hidden=!x.hidden;apiSave(['posts']);renderAdminTab()">${p.hidden ? 'Unhide' : 'Hide'}</button>
-        <button class="btn btn-xs btn-danger" onclick="deletePost('${p.id}')">Delete</button>
-        ${reveal ? `<button class="btn btn-xs" onclick="messageUser('${p.author}')">Message author</button>` : ''}
-      </div>
-    </div>
-  `).join('');
-}
+  let inboxHTML = '';
+  if (canInbox) {
+    const msgs = db.messages.filter(m => m.to === 'admin' || m.from === 'admin');
+    const threads = {};
+    msgs.forEach(m => {
+      const k = m.from === 'admin' ? m.to : m.from;
+      if (!threads[k]) threads[k] = [];
+      threads[k].push(m);
+    });
+    const keys = Object.keys(threads).sort((a, b) => {
+      const ta = threads[a][threads[a].length - 1].createdAt || 0;
+      const tb = threads[b][threads[b].length - 1].createdAt || 0;
+      return tb - ta;
+    });
 
-function tabSupport() {
-  const msgs = db.messages.filter(m => m.to === 'admin' || m.from === 'admin');
-  if (!msgs.length) return '<div class="adm-card"><h3>Admin inbox</h3><div class="empty">No messages yet</div></div>';
-
-  const threads = {};
-  msgs.forEach(m => {
-    const k = m.from === 'admin' ? m.to : m.from;
-    if (!threads[k]) threads[k] = [];
-    threads[k].push(m);
-  });
-
-  const userKeys = Object.keys(threads).sort((a, b) => {
-    const ta = threads[a][threads[a].length - 1].createdAt || 0;
-    const tb = threads[b][threads[b].length - 1].createdAt || 0;
-    return tb - ta;
-  });
-
-  return userKeys.map(u => {
-    const list = threads[u].sort((a, b) => a.createdAt - b.createdAt);
-    const unread = list.filter(m => m.to === 'admin' && !m.read).length;
-    return `
-      <div class="adm-card" style="${unread ? 'border-color:#ff4d8d' : ''}">
-        <div class="adm-row">
-          <div style="display:flex;gap:10px;align-items:center">
-            ${avatarHTML(u, 'small')}
-            <div>
-              <div style="font-weight:600;color:#ffb0cd">
-                ${esc(displayNameOf(u))}
-                ${unread ? `<span class="chip alt">${unread} new</span>` : ''}
+    inboxHTML = `
+      <div class="adm-card">
+        <h3>💬 Support Inbox (${keys.length})</h3>
+        ${keys.length ? keys.map(u => {
+          const list = threads[u].sort((a, b) => a.createdAt - b.createdAt);
+          const unread = list.filter(m => m.to === 'admin' && !m.read).length;
+          return `
+            <div class="thread-box" style="${unread ? 'border:1px solid #ff4d8d' : ''}">
+              <div class="adm-row">
+                <div style="display:flex;gap:8px;align-items:center">
+                  ${avatarHTML(u, 'small')}
+                  <div>
+                    <div class="people-name">${esc(displayNameOf(u))} ${unread ? `<span class="chip alt">${unread} new</span>` : ''}</div>
+                    <div class="people-sub">@${esc(u)}</div>
+                  </div>
+                </div>
+                ${unread ? `<button class="btn btn-xs" onclick="markThreadRead('${u}')">Mark read</button>` : ''}
               </div>
-              <div class="adm-time">@${esc(u)} • ${esc(db.users[u]?.location || 'Unknown')}</div>
+              <div class="adm-comments">
+                ${list.map(m => `
+                  <div class="adm-comment" style="${m.to === 'admin' && !m.read ? 'border-left:3px solid #ff4d8d' : (m.from === 'admin' ? 'background:#3d2344' : '')}">
+                    <strong>${m.from === 'admin' ? 'Admin' : esc(displayNameOf(m.from))}</strong>
+                    <span class="adm-text">${esc(m.text)}</span>
+                    <span class="adm-time">${timeAgo(m.createdAt)}</span>
+                  </div>
+                `).join('')}
+              </div>
+              <div class="adm-actions">
+                <input type="text" id="reply-${u}" placeholder="Reply to @${esc(u)}..." style="flex:1;min-width:120px">
+                <button class="btn btn-xs btn-primary" onclick="replyAdmin('${u}')">Reply</button>
+              </div>
             </div>
-          </div>
-          ${unread ? `<button class="btn btn-xs" onclick="markThreadRead('${u}')">Mark read</button>` : ''}
-        </div>
-        <div class="adm-comments">
-          ${list.map(m => `
-            <div class="adm-comment" style="${m.to === 'admin' && !m.read ? 'border-left:3px solid #ff4d8d;background:#3a1e42' : (m.from === 'admin' ? 'background:#3d2344' : '')}">
-              <strong>${m.from === 'admin' ? 'Admin' : esc(displayNameOf(m.from))}</strong>
-              <span class="adm-text">${esc(m.text)}</span>
-              <span class="adm-time">${timeAgo(m.createdAt)}</span>
-            </div>
-          `).join('')}
-        </div>
-        <div class="adm-actions">
-          <input type="text" id="reply-${u}" placeholder="Reply to @${esc(u)}..." style="flex:1;min-width:140px">
-          <button class="btn btn-xs btn-primary" onclick="replyAdmin('${u}')">Reply</button>
-        </div>
+          `;
+        }).join('') : '<div class="empty">No admin messages yet</div>'}
       </div>
     `;
-  }).join('');
+  }
+
+  let modHTML = '';
+  if (canMod) {
+    const posts = (Array.isArray(db.posts) ? db.posts : []);
+    modHTML = `
+      <div class="adm-card">
+        <h3>📝 Posts & Comments Moderation (${posts.length})</h3>
+        ${posts.length ? posts.map(p => `
+          <div class="mod-post">
+            <div class="adm-row">
+              <div style="display:flex;gap:8px;align-items:center">
+                ${avatarHTML(p.author, 'small')}
+                <div>
+                  <div class="people-name">
+                    ${p.anonymous ? 'Anonymous Sister' : esc(displayNameOf(p.author))}
+                    ${p.hidden ? '<span class="chip muted">hidden</span>' : ''}
+                  </div>
+                  <div class="people-sub">${timeAgo(p.createdAt)}</div>
+                </div>
+              </div>
+              ${reveal && p.anonymous ? `<span class="chip">real: @${esc(p.author)}</span>` : ''}
+            </div>
+            ${p.text ? `<div class="adm-text">${esc(p.text)}</div>` : ''}
+            <div class="adm-compact-actions">
+              <button class="btn" onclick="const x=db.posts.find(z=>z.id==='${p.id}');x.hidden=!x.hidden;apiSave(['posts'],true);renderAdminTab()">${p.hidden ? 'Unhide' : 'Hide'}</button>
+              <button class="btn btn-danger" onclick="deletePost('${p.id}')">Delete</button>
+              ${reveal ? `<button class="btn" onclick="messageUser('${p.author}')">Msg author</button>` : ''}
+            </div>
+            ${(p.comments || []).length ? `<div class="adm-comments">
+              ${p.comments.map(c => `
+                <div class="adm-comment">
+                  <strong>${c.anonymous ? 'Anon' : esc(displayNameOf(c.author))}</strong>
+                  <span class="adm-text">${esc(c.text)}</span>
+                  ${reveal && c.anonymous ? `<span class="chip">real: @${esc(c.author)}</span>` : ''}
+                  ${(isSuper || d.moderate_comments) ? `<button class="btn btn-xs btn-danger" onclick="deleteComment('${p.id}','${c.id}')">Del</button>` : ''}
+                </div>
+              `).join('')}
+            </div>` : ''}
+          </div>
+        `).join('') : '<div class="empty">No posts yet</div>'}
+      </div>
+    `;
+  }
+
+  return inboxHTML + modHTML || '<div class="adm-card"><div class="empty">No permissions assigned</div></div>';
 }
 
 function markThreadRead(u) {
   db.messages.forEach(m => { if (m.from === u && m.to === 'admin') m.read = true; });
-  apiSave(['messages']);
+  apiSave(['messages'], true);
   renderAdminPanel();
   toast('Marked as read');
 }
@@ -1678,120 +1831,135 @@ function replyAdmin(u) {
   if (!text) return;
   db.messages.push({ id: uid(), from: 'admin', to: u, text, createdAt: now(), read: false });
   db.messages.forEach(m => { if (m.from === u && m.to === 'admin') m.read = true; });
-  apiSave(['messages']);
   addNotif(u, { type: 'admin_message', text: 'New message from the admin team', from: 'admin' });
+  trackTraffic('interaction');
+  apiSave(['messages', 'notifs', 'settings'], true);
   renderAdminPanel();
-  toast('Reply sent');
+  toast('Reply sent to @' + u);
 }
-
-function tabBroadcast() {
-  const s = db.settings;
-  const isSuper = state.admin.type === 'super';
-  const d = isSuper ? ALL_DUTIES : (db.users[state.admin.username]?.duties || {});
-  return `
-    ${(isSuper || d.announcements) ? `
-      <div class="adm-card">
-        <h3>📢 Announcement (sends real-time to all users)</h3>
-        <textarea id="announce-text" placeholder="Write announcement...">${esc(s.announcement || '')}</textarea>
-        <div class="adm-actions">
-          <button class="btn btn-xs btn-primary" onclick="sendAnnouncementToAll()">Send to all users</button>
-          <button class="btn btn-xs btn-danger" onclick="clearAnnouncement()">Clear</button>
-        </div>
-        ${s.announcementAt ? `<div class="adm-time" style="margin-top:8px">Last sent: ${timeAgo(s.announcementAt)}</div>` : ''}
-      </div>` : ''}
-    ${(isSuper || d.pause_chat) ? `
-      <div class="adm-card">
-        <h3>🛑 Chat Control</h3>
-        <div class="adm-row">
-          <span>Pause all chatting</span>
-          <button class="btn btn-xs btn-primary" onclick="db.settings.chatPaused=!db.settings.chatPaused;apiSave(['settings']);renderAdminTab()">
-            ${s.chatPaused ? 'Resume' : 'Pause'}
-          </button>
-        </div>
-      </div>` : ''}
-  `;
-}
-
 function tabSettings() {
   const s = db.settings;
   return `
     <div class="adm-card">
       <h3>🔐 Founder Credentials</h3>
-      <input type="text" id="set-su" value="${esc(s.superUser)}">
-      <input type="password" id="set-sp" value="${esc(s.superPass)}">
+      <input type="text" id="set-su" value="${esc(s.superUser)}" placeholder="Founder email">
+      <input type="password" id="set-sp" value="${esc(s.superPass)}" placeholder="Founder password">
       <div class="adm-actions">
-        <button class="btn btn-xs btn-primary" onclick="db.settings.superUser=document.getElementById('set-su').value.trim();db.settings.superPass=document.getElementById('set-sp').value;apiSave(['settings']);toast('Saved')">Save</button>
+        <button class="btn btn-xs btn-primary" onclick="saveFounderCreds()">Save</button>
       </div>
     </div>
+
     <div class="adm-card">
       <h3>🛡️ Master Admin Password</h3>
-      <input type="password" id="set-ap" value="${esc(s.adminPass)}">
+      <input type="password" id="set-ap" value="${esc(s.adminPass)}" placeholder="Master admin password">
       <div class="adm-actions">
-        <button class="btn btn-xs btn-primary" onclick="db.settings.adminPass=document.getElementById('set-ap').value;apiSave(['settings']);toast('Saved')">Save</button>
+        <button class="btn btn-xs btn-primary" onclick="saveMasterPass()">Save</button>
       </div>
     </div>
+
     <div class="adm-card">
-      <h3>⚙️ Platform</h3>
+      <h3>⚙️ Platform Limits</h3>
       <label class="adm-time">Max photos per post</label>
-      <input type="number" id="set-mi" min="1" max="4" value="${s.maxImages}">
-      <label class="adm-time">Compression MB</label>
-      <input type="number" id="set-mb" min="0.2" max="5" step="0.1" value="${s.maxImageMB}">
+      <input type="number" id="set-mi" min="1" max="4" value="${s.maxImages || 2}">
+      <label class="adm-time">Compression target (MB)</label>
+      <input type="number" id="set-mb" min="0.2" max="5" step="0.1" value="${s.maxImageMB || 1}">
       <div class="adm-actions">
-        <button class="btn btn-xs btn-primary" onclick="db.settings.maxImages=+document.getElementById('set-mi').value||2;db.settings.maxImageMB=+document.getElementById('set-mb').value||1;apiSave(['settings']);toast('Saved')">Save</button>
+        <button class="btn btn-xs btn-primary" onclick="saveLimits()">Save</button>
+      </div>
+    </div>
+
+    <div class="adm-card">
+      <h3>📢 Full Announcement</h3>
+      <textarea id="announce-text" placeholder="Write announcement...">${esc(s.announcement || '')}</textarea>
+      <div class="adm-actions">
+        <button class="btn btn-xs btn-primary" onclick="sendAnnouncementToAll()">Send to all users</button>
+        <button class="btn btn-xs btn-danger" onclick="clearAnnouncement()">Clear</button>
       </div>
     </div>
   `;
 }
 
+function saveFounderCreds() {
+  const u = document.getElementById('set-su').value.trim();
+  const p = document.getElementById('set-sp').value;
+  if (!u || !p) return toast('Both fields required');
+  db.settings.superUser = u;
+  db.settings.superPass = p;
+  apiSave(['settings'], true);
+  toast('Founder credentials updated');
+}
+
+function saveMasterPass() {
+  const p = document.getElementById('set-ap').value;
+  if (!p) return toast('Password required');
+  db.settings.adminPass = p;
+  apiSave(['settings'], true);
+  toast('Master admin password updated');
+}
+
+function saveLimits() {
+  const mi = parseInt(document.getElementById('set-mi').value, 10);
+  const mb = parseFloat(document.getElementById('set-mb').value);
+  if (mi >= 1 && mi <= 4) db.settings.maxImages = mi;
+  if (mb >= 0.2 && mb <= 5) db.settings.maxImageMB = mb;
+  apiSave(['settings'], true);
+  toast('Platform limits saved');
+}
 function isTypingIn(containerId) {
   const ae = document.activeElement;
   if (!ae) return false;
   const isField = ae.tagName === 'TEXTAREA' ||
-    (ae.tagName === 'INPUT' && !['checkbox', 'radio', 'file', 'button'].includes(ae.type));
+    (ae.tagName === 'INPUT' && !['checkbox', 'radio', 'file', 'button', 'submit'].includes(ae.type));
   if (!isField) return false;
-  if (String(ae.value || '').trim().length === 0) return false;
   const cont = document.getElementById(containerId);
   return !!(cont && cont.contains(ae));
 }
 
+let polling = false;
 async function pollTick() {
-  if (!state.user && !state.admin) return;
+  if (polling || (!state.user && !state.admin)) return;
+  polling = true;
+  try {
+    const prevAdminUnread = adminUnreadCount();
+    await apiLoad();
+    refreshBadges();
+    loadAnnouncement();
 
-  const prevAdminUnread = adminUnreadCount();
-  await apiLoad();
-  refreshBadges();
-  loadAnnouncement();
-
-  const newAdminUnread = adminUnreadCount();
-  if (state.admin && newAdminUnread > prevAdminUnread) {
-    const latest = db.messages.filter(m => m.to === 'admin' && !m.read).slice(-1)[0];
-    toast('💬 New admin message' + (latest ? ' from @' + latest.from : ''));
-  }
-
-  checkAnnouncementPopup();
-
-  const snap = JSON.stringify(db.posts) + JSON.stringify(db.messages) +
-    JSON.stringify(db.notifs) + JSON.stringify(db.settings) +
-    JSON.stringify(db.presence) + JSON.stringify(db.users);
-  if (snap === lastSnap) return;
-  lastSnap = snap;
-
-  if (state.user) {
-    if (state.activeSection === 'feed' && !isTypingIn('posts-container')) renderFeed();
-    if (state.activeSection === 'inbox') {
-      if (state.chatWith) renderMessages();
-      else renderConversations();
+    const newAdminUnread = adminUnreadCount();
+    if (state.admin && newAdminUnread > prevAdminUnread) {
+      const latest = db.messages.filter(m => m.to === 'admin' && !m.read).slice(-1)[0];
+      toast('💬 New admin message' + (latest ? ' from @' + latest.from : ''));
     }
-   if (state.activeSection === 'friends' && !isTypingIn('friends')) renderFriends();
-   if (state.activeSection === 'profile') renderProfile();
-  }
 
-  const panel = document.getElementById('admin-panel');
-  if (state.admin && panel && !panel.classList.contains('hidden') && !isTypingIn('panel-body')) {
-    renderAdminPanel();
+    checkAnnouncementPopup();
+
+    const snap = JSON.stringify(db.posts) + JSON.stringify(db.messages) +
+      JSON.stringify(db.notifs) + JSON.stringify(db.settings) +
+      JSON.stringify(db.presence) + JSON.stringify(db.users);
+    if (snap === lastSnap) return;
+    lastSnap = snap;
+
+    if (state.user) {
+      if (state.activeSection === 'feed' && !isTypingIn('posts-container')) renderFeed();
+      if (state.activeSection === 'inbox') {
+        if (state.chatWith) renderMessages();
+        else renderConversations();
+      }
+      if (state.activeSection === 'friends' && !isTypingIn('friends')) renderFriends();
+      if (state.activeSection === 'profile') renderProfile();
+    }
+
+    const panel = document.getElementById('admin-panel');
+    if (state.admin && panel && !panel.classList.contains('hidden') && !isTypingIn('panel-body')) {
+      renderAdminTab();
+    }
+  } finally {
+    polling = false;
   }
 }
 function boot() {
+  injectAdminCSS();
+
   ['logo-auth', 'logo-main'].forEach(id => {
     const el = document.getElementById(id);
     if (!el) return;
@@ -1825,12 +1993,12 @@ function boot() {
           if (state.online) clearSession();
           refreshBadges();
         }
-      }, 1200);
+      }, 1000);
     } else {
       refreshBadges();
     }
-    setInterval(pollTick, 1000);
-    setInterval(() => { if (state.user) beat(); }, 15000);
+    setInterval(pollTick, 2500);
+    setInterval(() => { if (state.user || state.admin) beat(); }, 12000);
   });
 }
 
