@@ -563,9 +563,11 @@ function renderFeed() {
 }
 
 function refreshPost(id) {
-  const el = document.querySelector(`[data-post="${id}"]`);
   const p = db.posts.find(x => x.id === id);
-  if (el && p) el.outerHTML = renderPost(p);
+  if (!p) return;
+  document.querySelectorAll(`[data-post="${id}"]`).forEach(el => {
+    el.outerHTML = renderPost(p);
+  });
 }
 
 function renderPost(p) {
@@ -634,43 +636,60 @@ function renderComments(p) {
     <div class="comments">
       ${list || '<div class="empty" style="padding:12px">No comments yet</div>'}
       <div class="comment-box">
-        <input type="text" id="cmt-${p.id}" value="${esc(commentDrafts[p.id] || '')}"
-          placeholder="Write a comment..." oninput="commentDrafts['${p.id}']=this.value"
-          onkeydown="if(event.key==='Enter'){event.preventDefault();addComment('${p.id}')}">
+        <input type="text" class="cmt-input" id="cmt-${p.id}"
+          value="${esc(commentDrafts[p.id] || '')}"
+          placeholder="Write a comment..."
+          oninput="commentDrafts['${p.id}']=this.value"
+          onkeydown="if(event.key==='Enter'){event.preventDefault();addComment('${p.id}', this)}">
         <label class="anon-check">
-          <input type="checkbox" id="cmt-anon-${p.id}">
+          <input type="checkbox" class="cmt-anon" id="cmt-anon-${p.id}">
           <span>Comment anonymously</span>
         </label>
-        <button class="btn btn-primary btn-sm" onclick="addComment('${p.id}')">Reply</button>
+        <button type="button" class="btn btn-primary btn-sm" onclick="addComment('${p.id}', this)">Reply</button>
       </div>
     </div>
   `;
 }
-
-function addComment(postId) {
+function addComment(postId, el) {
   const user = actorId();
   if (!user) return toast('Login first');
-  const input = document.getElementById('cmt-' + postId);
+
+  const card = el && el.closest ? el.closest('.post-card') : document.querySelector(`[data-post="${postId}"]`);
+  const input = card ? card.querySelector('.cmt-input') : document.getElementById('cmt-' + postId);
   const text = input ? input.value.trim() : '';
   if (!text) return toast('Write a comment first');
-  const anonEl = document.getElementById('cmt-anon-' + postId);
+
+  const anonEl = card ? card.querySelector('.cmt-anon') : document.getElementById('cmt-anon-' + postId);
   const anon = anonEl ? anonEl.checked : false;
 
   const p = db.posts.find(x => x.id === postId);
   if (!p) return;
   if (!p.comments) p.comments = [];
   p.comments.push({ id: uid(), author: user, anonymous: anon, text, createdAt: now() });
-  apiSave(['posts']);
   delete commentDrafts[postId];
 
   const actor = anon ? 'Someone' : displayNameOf(user);
   if (p.author !== user) {
-    addNotif(p.author, { type: 'comment', text: `${actor} commented on your post`, postId: p.id, from: user });
+    addNotif(p.author, {
+      type: 'comment',
+      text: `${actor} commented on your post`,
+      postId: p.id,
+      from: user
+    });
   }
-  const prev = new Set(p.comments.slice(0, -1).map(c => c.author).filter(a => a !== user && a !== p.author));
-  prev.forEach(a => addNotif(a, { type: 'reply', text: `${actor} replied on a post you commented on`, postId: p.id, from: user }));
+  const prev = new Set(
+    p.comments.slice(0, -1).map(c => c.author).filter(a => a !== user && a !== p.author)
+  );
+  prev.forEach(a => addNotif(a, {
+    type: 'reply',
+    text: `${actor} replied on a post you commented on`,
+    postId: p.id,
+    from: user
+  }));
 
+  apiSave(['posts', 'notifs']);
   refreshPost(postId);
+  toast(anon ? 'Replied anonymously 🌸' : 'Reply posted 🌸');
 }
 
 function toggleLike(id) {
@@ -1763,8 +1782,8 @@ async function pollTick() {
       if (state.chatWith) renderMessages();
       else renderConversations();
     }
-    if (state.activeSection === 'friends' && !isTypingIn('add-friend-input')) renderFriends();
-    if (state.activeSection === 'profile') renderProfile();
+   if (state.activeSection === 'friends' && !isTypingIn('friends')) renderFriends();
+   if (state.activeSection === 'profile') renderProfile();
   }
 
   const panel = document.getElementById('admin-panel');
