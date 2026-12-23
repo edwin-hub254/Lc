@@ -144,32 +144,86 @@ function toggleTheme() {
   apiSave(['settings']);
 }
 
+function setCookie(name, value, days) {
+  const secure = location.protocol === 'https:' ? '; Secure' : '';
+  const exp = days ? '; max-age=' + (days * 86400) : '; max-age=0';
+  document.cookie = name + '=' + encodeURIComponent(value || '') + '; path=/' + exp + '; SameSite=Lax' + secure;
+}
+
+function readCookie(name) {
+  const m = document.cookie.match(new RegExp('(?:^|;\\s*)' + name + '=([^;]+)'));
+  return m ? decodeURIComponent(m[1]) : null;
+}
+
 function saveSession(username) {
+  if (!username) return;
   try { localStorage.setItem('lc_session_user', username); } catch (e) {}
   try { sessionStorage.setItem('lc_session_user', username); } catch (e) {}
-  document.cookie = 'lc_session_user=' + encodeURIComponent(username) + '; path=/; max-age=2592000; SameSite=Lax';
+  setCookie('lc_session_user', username, 30);
 }
+
 function getSession() {
   let u = null;
   try { u = localStorage.getItem('lc_session_user'); } catch (e) {}
   if (!u) { try { u = sessionStorage.getItem('lc_session_user'); } catch (e) {} }
-  if (!u) {
-    const m = document.cookie.match(/(?:^|;\s*)lc_session_user=([^;]+)/);
-    if (m) u = decodeURIComponent(m[1]);
-  }
+  if (!u) u = readCookie('lc_session_user');
   return u || null;
 }
+
 function clearSession() {
   try { localStorage.removeItem('lc_session_user'); } catch (e) {}
   try { sessionStorage.removeItem('lc_session_user'); } catch (e) {}
-  document.cookie = 'lc_session_user=; path=/; max-age=0; SameSite=Lax';
+  setCookie('lc_session_user', '', 0);
+}
+
+function saveAdminSession(admin) {
+  if (!admin) return;
+  const val = JSON.stringify(admin);
+  try { localStorage.setItem('lc_session_admin', val); } catch (e) {}
+  try { sessionStorage.setItem('lc_session_admin', val); } catch (e) {}
+  setCookie('lc_session_admin', val, 7);
+}
+
+function getAdminSession() {
+  let raw = null;
+  try { raw = localStorage.getItem('lc_session_admin'); } catch (e) {}
+  if (!raw) { try { raw = sessionStorage.getItem('lc_session_admin'); } catch (e) {} }
+  if (!raw) raw = readCookie('lc_session_admin');
+  if (!raw) return null;
+  try { return JSON.parse(raw); } catch (e) { return null; }
+}
+
+function clearAdminSession() {
+  try { localStorage.removeItem('lc_session_admin'); } catch (e) {}
+  try { sessionStorage.removeItem('lc_session_admin'); } catch (e) {}
+  setCookie('lc_session_admin', '', 0);
+}
+
+function cacheUsers() {
+  try { localStorage.setItem('lc_cache_users', JSON.stringify(db.users || {})); } catch (e) {}
+}
+
+function getCachedUsers() {
+  try {
+    const raw = localStorage.getItem('lc_cache_users');
+    return raw ? JSON.parse(raw) : {};
+  } catch (e) { return {}; }
 }
 async function apiLoad() {
+  // Preload cached users so refresh keeps profile/avatar even if network is slow
+  const cachedUsers = getCachedUsers();
+  if (Object.keys(db.users || {}).length === 0 && Object.keys(cachedUsers).length) {
+    db.users = cachedUsers;
+  }
+
   try {
     const r = await fetch('/api/state', { cache: 'no-store' });
     if (!r.ok) throw 0;
     const d = await r.json();
-    if (d.users && !dirtyKeys.has('users')) db.users = d.users;
+    if (d.users && !dirtyKeys.has('users')) {
+      db.users = d.users;
+      cacheUsers();
+    }
     if (d.posts && !dirtyKeys.has('posts')) db.posts = Array.isArray(d.posts) ? d.posts : [];
     if (d.messages && !dirtyKeys.has('messages')) db.messages = Array.isArray(d.messages) ? d.messages : [];
     if (d.notifs && !dirtyKeys.has('notifs')) db.notifs = Array.isArray(d.notifs) ? d.notifs : [];
@@ -193,6 +247,7 @@ async function apiLoad() {
 async function flushSave() {
   clearTimeout(saveTimer);
   if (!pendingSaveKeys.size) return;
+
   const keys = Array.from(pendingSaveKeys);
   pendingSaveKeys.clear();
   const payload = {};
@@ -204,18 +259,30 @@ async function flushSave() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload)
     });
+
     if (!r.ok) {
       const txt = await r.text().catch(() => '');
       console.error('Save failed:', r.status, txt);
-      keys.forEach(k => { pendingSaveKeys.add(k); dirtyKeys.add(k); });
+      keys.forEach(k => {
+        pendingSaveKeys.add(k);
+        dirtyKeys.add(k);
+      });
       toast('⚠️ Server save failed: ' + (txt || r.status));
       return;
     }
-    keys.forEach(k => { if (!pendingSaveKeys.has(k)) dirtyKeys.delete(k); });
+
+    if (keys.includes('users')) cacheUsers();
+
+    keys.forEach(k => {
+      if (!pendingSaveKeys.has(k)) dirtyKeys.delete(k);
+    });
   } catch (e) {
     console.error('Sync error:', e);
-    keys.forEach(k => { pendingSaveKeys.add(k); dirtyKeys.add(k); });
-    toast('⚠️ Network error — post will retry');
+    keys.forEach(k => {
+      pendingSaveKeys.add(k);
+      dirtyKeys.add(k);
+    });
+    toast('⚠️ Network error — will retry');
   }
 }
 function apiSave(keys, immediate) {
@@ -413,6 +480,7 @@ function login() {
   state.user = username;
   saveSession(username);
   u.lastActive = now();
+  cacheUsers();
   trackTraffic('interaction');
   apiSave(['users', 'settings'], true);
 
@@ -489,9 +557,11 @@ function superLogin() {
   }
   state.admin = { type: 'super', username: s.superUser };
   adminTab = 'dash';
+  saveAdminSession(state.admin);
   closeModal();
   openAdminPanel();
 }
+
 
 function openAdminLogin() {
   openModal(`
@@ -865,11 +935,14 @@ function canRevealNow() {
   return !!(state.user && db.users[state.user]?.role === 'admin' && db.users[state.user]?.duties?.identity_reveal);
 }
 
+let lastFeedSnap = '';
+
 function renderFeed() {
   const c = document.getElementById('posts-container');
   if (!c) return;
   try {
     const list = (Array.isArray(db.posts) ? db.posts : []).filter(p => p && !p.hidden);
+    lastFeedSnap = JSON.stringify(list);
     if (!list.length) {
       c.innerHTML = '<div class="empty">No posts yet.<br>Be the first sister to share 💗</div>';
       return;
@@ -879,12 +952,36 @@ function renderFeed() {
     c.innerHTML = `<div class="empty">⚠️ Feed error: ${esc(err.message)}</div>`;
   }
 }
+
 function refreshPost(id) {
   const p = db.posts.find(x => x.id === id);
   if (!p) return;
   document.querySelectorAll(`[data-post="${id}"]`).forEach(el => {
+    // Preserve playing video state if the post has a video
+    const oldVideos = Array.from(el.querySelectorAll('video')).map(v => ({
+      src: v.currentSrc || v.src,
+      time: v.currentTime || 0,
+      paused: v.paused,
+      muted: v.muted
+    }));
     el.outerHTML = renderPost(p);
+    const newEl = document.querySelector(`[data-post="${id}"]`);
+    if (newEl && oldVideos.length) {
+      const newVideos = Array.from(newEl.querySelectorAll('video'));
+      newVideos.forEach((nv, idx) => {
+        const old = oldVideos[idx];
+        if (!old) return;
+        nv.muted = old.muted;
+        const setTime = () => {
+          try { nv.currentTime = old.time; } catch (e) {}
+          if (!old.paused) nv.play().catch(() => {});
+        };
+        if (nv.readyState >= 1) setTime();
+        else nv.addEventListener('loadedmetadata', setTime, { once: true });
+      });
+    }
   });
+  lastFeedSnap = JSON.stringify((db.posts || []).filter(x => x && !x.hidden));
 }
 
 function renderPost(p) {
@@ -1730,6 +1827,7 @@ function openAdminPanel() {
 }
 
 function closeAdminPanel() {
+clearAdminSession();
   document.getElementById('admin-panel').classList.add('hidden');
   state.admin = null;
   if (state.user) {
@@ -2387,6 +2485,8 @@ function isTypingIn(containerId) {
 }
 
 let polling = false;
+let lastAdminSnap = '';
+
 async function pollTick() {
   if (polling || (!state.user && !state.admin)) return;
   polling = true;
@@ -2404,14 +2504,17 @@ async function pollTick() {
 
     checkAnnouncementPopup();
 
-    const snap = JSON.stringify(db.posts) + JSON.stringify(db.messages) +
-      JSON.stringify(db.notifs) + JSON.stringify(db.settings) +
-      JSON.stringify(db.presence) + JSON.stringify(db.users);
-    if (snap === lastSnap) return;
-    lastSnap = snap;
+    const currentFeedSnap = JSON.stringify((Array.isArray(db.posts) ? db.posts : []).filter(p => p && !p.hidden));
 
     if (state.user) {
-      if (state.activeSection === 'feed' && !isTypingIn('posts-container')) renderFeed();
+      if (state.activeSection === 'feed' && !isTypingIn('posts-container')) {
+        const anyVideoPlaying = Array.from(document.querySelectorAll('#posts-container video'))
+          .some(v => !v.paused && !v.ended);
+
+        if (currentFeedSnap !== lastFeedSnap && !anyVideoPlaying) {
+          renderFeed();
+        }
+      }
       if (state.activeSection === 'inbox') {
         if (state.chatWith) renderMessages();
         else renderConversations();
@@ -2422,7 +2525,13 @@ async function pollTick() {
 
     const panel = document.getElementById('admin-panel');
     if (state.admin && panel && !panel.classList.contains('hidden') && !isTypingIn('panel-body')) {
-      renderAdminTab();
+      const adminSnap = JSON.stringify([db.posts, db.messages, db.users, db.settings]);
+      const anyAdminVideoPlaying = Array.from(panel.querySelectorAll('video'))
+        .some(v => !v.paused && !v.ended);
+      if (adminSnap !== lastAdminSnap && !anyAdminVideoPlaying) {
+        lastAdminSnap = adminSnap;
+        renderAdminTab();
+      }
     }
   } finally {
     polling = false;
@@ -2439,6 +2548,7 @@ function boot() {
   });
 
   document.getElementById('theme-btn')?.addEventListener('click', toggleTheme);
+  document.getElementById('share-btn')?.addEventListener('click', shareApp);
   document.getElementById('lock-btn')?.addEventListener('click', openAdminLogin);
   document.getElementById('bell-btn')?.addEventListener('click', openNotifications);
   document.getElementById('online-btn')?.addEventListener('click', showOnline);
@@ -2450,25 +2560,54 @@ function boot() {
   });
   document.addEventListener('keydown', e => { if (e.key === 'Escape') closeModal(); });
 
+  // 1. Instant restore from local cache BEFORE network call
+  const cached = getCachedUsers();
+  if (Object.keys(db.users).length === 0 && Object.keys(cached).length) db.users = cached;
+  applyTheme(db.settings.theme || 'light');
+
+  const savedUser = getSession();
+  const savedAdmin = getAdminSession();
+
+  if (savedAdmin && savedAdmin.type && savedAdmin.username) {
+    state.admin = savedAdmin;
+    if (savedUser && db.users[savedUser]) state.user = savedUser;
+    document.getElementById('auth-screen').classList.add('hidden');
+    document.getElementById('app').classList.add('hidden');
+    document.getElementById('admin-panel').classList.remove('hidden');
+    renderAdminPanel();
+  } else if (savedUser) {
+    state.user = savedUser;
+    enterApp();
+  } else {
+    refreshBadges();
+  }
+
+  // 2. Background sync with D1
   apiLoad().then(() => {
-    const saved = getSession();
-    if (saved && db.users[saved] && !db.users[saved].banned) {
-      state.user = saved;
-      enterApp();
-    } else if (saved) {
-      setTimeout(async () => {
-        await apiLoad();
-        if (db.users[saved] && !db.users[saved].banned) {
-          state.user = saved;
+    cacheUsers();
+
+    if (savedUser && !state.admin) {
+      if (db.users[savedUser] && db.users[savedUser].banned && state.online) {
+        clearSession();
+        state.user = null;
+        document.getElementById('app').classList.add('hidden');
+        document.getElementById('auth-screen').classList.remove('hidden');
+        toast('Your account has been suspended');
+      } else if (db.users[savedUser]) {
+        if (!state.user) {
+          state.user = savedUser;
           enterApp();
         } else {
-          if (state.online) clearSession();
+          renderHeaderAvatar();
           refreshBadges();
+          loadAnnouncement();
+          if (state.activeSection === 'feed') renderFeed();
+          if (state.activeSection === 'profile') renderProfile();
         }
-      }, 1000);
-    } else {
-      refreshBadges();
+      }
+      // If D1 returned empty users (slow/failed), keep session — do NOT logout
     }
+
     setInterval(pollTick, 2500);
     setInterval(() => { if (state.user || state.admin) beat(); }, 12000);
   });
