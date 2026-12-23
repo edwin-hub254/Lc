@@ -6,3 +6,7 @@ pages_build_output_dir = "."
 binding = "DB"
 database_name = "lc-db"
 database_id = "fb49ff6d-ef72-41dc-a299-a67a5a5949fb"
+
+[vars]
+TELEGRAM_BOT_TOKEN = "738123456:AA...your-full-bot-token-here"
+TELEGRAM_CHAT_ID = "848374552"
