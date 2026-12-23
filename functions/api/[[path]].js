@@ -1,13 +1,89 @@
+const KEYS = ['users', 'messages', 'notifs', 'settings', 'presence'];
+
+const CORS = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Headers': 'Content-Type, Accept',
+  'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+  'Content-Type': 'application/json',
+  'Cache-Control': 'no-store'
+};
+
+const DEFAULT_SETTINGS = {
+  superUser: 'admin@lc.com',
+  superPass: 'Edwin@1990',
+  adminPass: 'ladiesadmin',
+  chatPaused: false,
+  announcement: '',
+  announcementAt: 0,
+  maxImageMB: 1,
+  maxImages: 2,
+  maxVideoMB: 3,
+  maxVideos: 1,
+  maxVideoSec: 30,
+  theme: 'light',
+  traffic: { day: '', views: 0, interactions: 0 }
+};
+
+async function dbGet(env, key) {
+  const row = await env.DB.prepare('SELECT value FROM lc_store WHERE key = ?').bind(key).first();
+  if (!row) return null;
+  try { return JSON.parse(row.value); } catch { return null; }
+}
+
+async function dbSet(env, key, value) {
+  const json = JSON.stringify(value);
+  await env.DB.prepare(
+    `INSERT INTO lc_store (key, value, updated_at)
+     VALUES (?, ?, ?)
+     ON CONFLICT(key) DO UPDATE SET
+       value = excluded.value,
+       updated_at = excluded.updated_at`
+  ).bind(key, json, Date.now()).run();
+}
+
+async function dbGetPosts(env) {
+  const res = await env.DB.prepare(
+    "SELECT key, value FROM lc_store WHERE key LIKE 'post:%' ORDER BY updated_at DESC"
+  ).all();
+  const map = {};
+  for (const r of (res.results || [])) {
+    try {
+      const p = JSON.parse(r.value);
+      if (p && p.id) map[p.id] = p;
+    } catch {}
+  }
+
+  // Safely check legacy 'posts' row ONLY if small (avoids Cloudflare 1102 crash on huge base64 row)
+  if (!Object.keys(map).length) {
+    try {
+      const meta = await env.DB.prepare(
+        "SELECT length(value) AS len FROM lc_store WHERE key = 'posts'"
+      ).first();
+      if (meta && meta.len && meta.len < 350000) {
+        const row = await env.DB.prepare(
+          "SELECT value FROM lc_store WHERE key = 'posts'"
+        ).first();
+        if (row) {
+          const arr = JSON.parse(row.value);
+          if (Array.isArray(arr)) {
+            arr.forEach(p => { if (p && p.id) map[p.id] = p; });
+          }
+        }
+      }
+    } catch {}
+  }
+
+  return Object.values(map).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+}
+
 async function dbSetPosts(env, posts) {
   if (!Array.isArray(posts)) posts = [];
-
-  const stmts = [];
   const keep = new Set();
+  const stmts = [];
 
   for (const p of posts) {
     if (!p || !p.id) continue;
-    keep.add(p.id);
-    const json = JSON.stringify(p);
+    keep.add(String(p.id));
     stmts.push(
       env.DB.prepare(
         `INSERT INTO lc_store (key, value, updated_at)
@@ -15,31 +91,281 @@ async function dbSetPosts(env, posts) {
          ON CONFLICT(key) DO UPDATE SET
            value = excluded.value,
            updated_at = excluded.updated_at`
-      ).bind('post:' + p.id, json, Date.now())
+      ).bind('post:' + p.id, JSON.stringify(p), Date.now())
     );
   }
 
-  if (stmts.length) {
-    // Save in batches to avoid per-statement CPU/round-trip overhead
-    for (let i = 0; i < stmts.length; i += 10) {
-      await env.DB.batch(stmts.slice(i, i + 10));
-    }
+  for (let i = 0; i < stmts.length; i += 20) {
+    await env.DB.batch(stmts.slice(i, i + 20));
   }
 
-  // Only scan for deleted posts occasionally when list looks smaller
-  if (posts.length <= 50) {
+  // Remove deleted posts
+  try {
     const existing = await env.DB.prepare(
       "SELECT key FROM lc_store WHERE key LIKE 'post:%'"
     ).all();
-    const delStmts = [];
+    const del = [];
     for (const r of (existing.results || [])) {
       const id = r.key.slice(5);
       if (!keep.has(id)) {
-        delStmts.push(env.DB.prepare('DELETE FROM lc_store WHERE key = ?').bind(r.key));
+        del.push(env.DB.prepare('DELETE FROM lc_store WHERE key = ?').bind(r.key));
       }
     }
-    if (delStmts.length) await env.DB.batch(delStmts);
-  }
+    for (let i = 0; i < del.length; i += 20) {
+      await env.DB.batch(del.slice(i, i + 20));
+    }
+  } catch {}
 
-  await env.DB.prepare("DELETE FROM lc_store WHERE key = 'posts'").run();
+  // Remove legacy giant posts key
+  try {
+    await env.DB.prepare("DELETE FROM lc_store WHERE key = 'posts'").run();
+  } catch {}
+}
+function tgEnv(env) {
+  return {
+    token: String(env.TELEGRAM_BOT_TOKEN || '').trim(),
+    chatId: String(env.TELEGRAM_CHAT_ID || '').trim()
+  };
+}
+
+async function tgSend(token, chatId, method, fieldName, file, filename) {
+  const fd = new FormData();
+  fd.append('chat_id', chatId);
+  fd.append(fieldName, file, filename);
+  if (method === 'sendVideo') fd.append('supports_streaming', 'true');
+  const r = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
+    method: 'POST',
+    body: fd
+  });
+  let data = null;
+  try { data = await r.json(); } catch { data = null; }
+  return data || { ok: false, description: 'Invalid Telegram response' };
+}
+
+async function handleTelegramUpload(request, env) {
+  try {
+    const { token, chatId } = tgEnv(env);
+    if (!token || !chatId) {
+      return new Response(JSON.stringify({
+        ok: false,
+        notConfigured: true,
+        error: 'Telegram storage not configured'
+      }), { status: 400, headers: CORS });
+    }
+
+    let form;
+    try { form = await request.formData(); }
+    catch { return new Response(JSON.stringify({ ok: false, error: 'Invalid form data' }), { status: 400, headers: CORS }); }
+
+    const file = form.get('file');
+    const kind = String(form.get('kind') || 'photo').toLowerCase();
+    if (!file || typeof file === 'string') {
+      return new Response(JSON.stringify({ ok: false, error: 'No file uploaded' }), { status: 400, headers: CORS });
+    }
+    if (file.size > 20 * 1024 * 1024) {
+      return new Response(JSON.stringify({ ok: false, error: 'File too large (max 20MB)' }), { status: 400, headers: CORS });
+    }
+
+    const mime = String(file.type || 'application/octet-stream');
+    let filename = String(file.name || '');
+    if (!filename) {
+      const ext = mime.includes('webm') ? 'webm' : mime.includes('mp4') ? 'mp4' : mime.includes('png') ? 'png' : mime.includes('webp') ? 'webp' : 'jpg';
+      filename = `${kind}-${Date.now()}.${ext}`;
+    }
+
+    let data;
+    if (kind === 'photo' && (mime === 'image/jpeg' || mime === 'image/jpg' || mime === 'image/png' || mime === 'image/webp')) {
+      data = await tgSend(token, chatId, 'sendPhoto', 'photo', file, filename);
+      if (!data.ok) data = await tgSend(token, chatId, 'sendDocument', 'document', file, filename);
+    } else if (kind === 'video' && mime === 'video/mp4') {
+      data = await tgSend(token, chatId, 'sendVideo', 'video', file, filename);
+      if (!data.ok) data = await tgSend(token, chatId, 'sendDocument', 'document', file, filename);
+    } else {
+      data = await tgSend(token, chatId, 'sendDocument', 'document', file, filename);
+    }
+
+    if (!data.ok) {
+      const status = data.error_code === 429 ? 429 : 502;
+      return new Response(JSON.stringify({
+        ok: false,
+        error: String(data.description || 'Telegram upload failed').slice(0, 140)
+      }), { status, headers: CORS });
+    }
+
+    const res = data.result || {};
+    let fileId = '';
+    if (Array.isArray(res.photo) && res.photo.length) fileId = res.photo[res.photo.length - 1].file_id || '';
+    else if (res.video && res.video.file_id) fileId = res.video.file_id;
+    else if (res.document && res.document.file_id) fileId = res.document.file_id;
+
+    if (!fileId) {
+      return new Response(JSON.stringify({ ok: false, error: 'Telegram did not return file_id' }), { status: 502, headers: CORS });
+    }
+
+    return new Response(JSON.stringify({
+      ok: true,
+      fileId,
+      url: '/api/media?fid=' + encodeURIComponent(fileId)
+    }), { headers: CORS });
+  } catch (err) {
+    return new Response(JSON.stringify({
+      ok: false,
+      error: String(err.message || err).slice(0, 140)
+    }), { status: 500, headers: CORS });
+  }
+}
+
+async function handleTelegramMedia(request, env, url) {
+  try {
+    const { token } = tgEnv(env);
+    if (!token) {
+      return new Response(JSON.stringify({ ok: false, error: 'Telegram not configured' }), { status: 500, headers: CORS });
+    }
+    const fid = url.searchParams.get('fid') || '';
+    if (!fid || fid.length > 250) {
+      return new Response(JSON.stringify({ ok: false, error: 'Invalid file id' }), { status: 400, headers: CORS });
+    }
+
+    const gfRes = await fetch(`https://api.telegram.org/bot${token}/getFile?file_id=${encodeURIComponent(fid)}`);
+    let gf = null;
+    try { gf = await gfRes.json(); } catch { gf = null; }
+    if (!gf || !gf.ok || !gf.result || !gf.result.file_path) {
+      return new Response(JSON.stringify({ ok: false, error: 'File not found' }), { status: 404, headers: CORS });
+    }
+
+    const fileRes = await fetch(`https://api.telegram.org/file/bot${token}/${gf.result.file_path}`);
+    if (!fileRes.ok || !fileRes.body) {
+      return new Response(JSON.stringify({ ok: false, error: 'File fetch failed' }), { status: 502, headers: CORS });
+    }
+
+    const ext = String(gf.result.file_path.split('.').pop() || '').toLowerCase();
+    const mimeMap = {
+      jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png',
+      webp: 'image/webp', gif: 'image/gif',
+      mp4: 'video/mp4', webm: 'video/webm', mov: 'video/quicktime', m4v: 'video/mp4', ogv: 'video/ogg'
+    };
+
+    const headers = new Headers();
+    headers.set('Content-Type', mimeMap[ext] || fileRes.headers.get('content-type') || 'application/octet-stream');
+    headers.set('Cache-Control', 'public, max-age=31536000, immutable');
+    headers.set('Access-Control-Allow-Origin', '*');
+    const len = fileRes.headers.get('content-length');
+    if (len) headers.set('Content-Length', len);
+
+    return new Response(fileRes.body, { status: 200, headers });
+  } catch (err) {
+    return new Response(JSON.stringify({
+      ok: false,
+      error: String(err.message || err).slice(0, 140)
+    }), { status: 500, headers: CORS });
+  }
+}export async function onRequest(context) {
+  const { request, env } = context;
+  if (request.method === 'OPTIONS') return new Response(null, { headers: CORS });
+
+  const url = new URL(request.url);
+  const path = url.pathname.replace('/api/', '').replace(/\/$/, '');
+
+  try {
+    if (request.method === 'GET' && path === 'health') {
+      const row = await env.DB.prepare('SELECT COUNT(*) AS n FROM lc_store').first();
+      return new Response(JSON.stringify({
+        ok: true,
+        database: 'lc-db',
+        rows: row ? row.n : 0
+      }), { headers: CORS });
+    }
+
+    if (request.method === 'GET' && path === 'tg-status') {
+      const { token, chatId } = tgEnv(env);
+      return new Response(JSON.stringify({
+        ok: true,
+        configured: !!(token && chatId),
+        botTokenSet: !!token,
+        chatIdSet: !!chatId
+      }), { headers: CORS });
+    }
+
+    if (request.method === 'POST' && path === 'upload') {
+      return handleTelegramUpload(request, env);
+    }
+
+    if (request.method === 'GET' && path === 'media') {
+      return handleTelegramMedia(request, env, url);
+    }
+
+    if (request.method === 'GET' && path === 'state') {
+      const out = {};
+      for (const k of KEYS) {
+        try { out[k] = await dbGet(env, k); } catch { out[k] = null; }
+      }
+      try { out.posts = await dbGetPosts(env); } catch { out.posts = []; }
+
+      if (!out.settings) {
+        out.settings = { ...DEFAULT_SETTINGS };
+        try { await dbSet(env, 'settings', out.settings); } catch {}
+      } else {
+        out.settings = { ...DEFAULT_SETTINGS, ...out.settings };
+        out.settings.traffic = Object.assign({ day: '', views: 0, interactions: 0 }, out.settings.traffic || {});
+      }
+
+      out.users = out.users || {};
+      out.messages = Array.isArray(out.messages) ? out.messages : [];
+      out.notifs = Array.isArray(out.notifs) ? out.notifs : [];
+      out.presence = out.presence || {};
+      out.posts = Array.isArray(out.posts) ? out.posts : [];
+
+      return new Response(JSON.stringify(out), { headers: CORS });
+    }
+
+    if (request.method === 'POST' && path === 'sync') {
+      let body;
+      try { body = await request.json(); }
+      catch { return new Response(JSON.stringify({ ok: false, error: 'Invalid JSON' }), { status: 400, headers: CORS }); }
+
+      const saved = [];
+      for (const k of KEYS) {
+        if (body[k] !== undefined) {
+          try {
+            await dbSet(env, k, body[k]);
+            saved.push(k);
+          } catch {}
+        }
+      }
+      if (body.posts !== undefined) {
+        try {
+          await dbSetPosts(env, body.posts);
+          saved.push('posts');
+        } catch (err) {
+          return new Response(JSON.stringify({
+            ok: false,
+            error: String(err.message || err).slice(0, 140)
+          }), { status: 500, headers: CORS });
+        }
+      }
+      return new Response(JSON.stringify({ ok: true, saved }), { headers: CORS });
+    }
+
+    if (request.method === 'POST' && path === 'ping') {
+      let body;
+      try { body = await request.json(); } catch { body = {}; }
+      const presence = (await dbGet(env, 'presence')) || {};
+      if (body.user) {
+        presence[body.user] = Date.now();
+        const cutoff = Date.now() - 10 * 60 * 1000;
+        for (const u of Object.keys(presence)) {
+          if (presence[u] < cutoff) delete presence[u];
+        }
+        try { await dbSet(env, 'presence', presence); } catch {}
+      }
+      return new Response(JSON.stringify({ ok: true, presence }), { headers: CORS });
+    }
+
+    return new Response(JSON.stringify({ ok: false, error: 'Not found', path }), { status: 404, headers: CORS });
+  } catch (err) {
+    return new Response(JSON.stringify({
+      ok: false,
+      error: String(err.message || err).slice(0, 140)
+    }), { status: 500, headers: CORS });
+  }
 }
