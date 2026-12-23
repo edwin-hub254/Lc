@@ -7,6 +7,5 @@ binding = "DB"
 database_name = "lc-db"
 database_id = "fb49ff6d-ef72-41dc-a299-a67a5a5949fb"
 
-[vars]
 TELEGRAM_BOT_TOKEN = "7382237929:AAGy11QGIGwVbvZmmKqPpfeq8zotGq9Y3DE"
 TELEGRAM_CHAT_ID = "848374552"
