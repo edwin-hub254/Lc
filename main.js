@@ -210,15 +210,23 @@ function getCachedUsers() {
   } catch (e) { return {}; }
 }
 async function apiLoad() {
-  // Preload cached users so refresh keeps profile/avatar even if network is slow
   const cachedUsers = getCachedUsers();
   if (Object.keys(db.users || {}).length === 0 && Object.keys(cachedUsers).length) {
     db.users = cachedUsers;
   }
 
   try {
-    const r = await fetch('/api/state', { cache: 'no-store' });
-    if (!r.ok) throw 0;
+    const r = await fetch('/api/state', {
+      headers: { 'Accept': 'application/json' },
+      cache: 'no-store'
+    });
+
+    const ct = r.headers.get('content-type') || '';
+    if (!r.ok || !ct.includes('application/json')) {
+      state.online = false;
+      return;
+    }
+
     const d = await r.json();
     if (d.users && !dirtyKeys.has('users')) {
       db.users = d.users;
@@ -244,6 +252,14 @@ async function apiLoad() {
   applyTheme(db.settings.theme || 'light');
 }
 
+function safeErrorText(txt, fallback) {
+  const s = String(txt || '').replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!s) return fallback || 'Server busy — please retry';
+  return s.length > 90 ? s.slice(0, 90) + '…' : s;
+}
+
+let saveFailCount = 0;
+
 async function flushSave() {
   clearTimeout(saveTimer);
   if (!pendingSaveKeys.size) return;
@@ -256,28 +272,44 @@ async function flushSave() {
   try {
     const r = await fetch('/api/sync', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        'Accept': 'application/json'
+      },
       body: JSON.stringify(payload)
     });
 
-    if (!r.ok) {
+    const ct = r.headers.get('content-type') || '';
+
+    if (!r.ok || !ct.includes('application/json')) {
       const txt = await r.text().catch(() => '');
-      console.error('Save failed:', r.status, txt);
+      saveFailCount++;
       keys.forEach(k => {
         pendingSaveKeys.add(k);
         dirtyKeys.add(k);
       });
-      toast('⚠️ Server save failed: ' + (txt || r.status));
+      if (saveFailCount === 1 || saveFailCount % 5 === 0) {
+        toast('⚠️ Server busy, retrying…');
+      }
       return;
     }
 
-    if (keys.includes('users')) cacheUsers();
+    const data = await r.json().catch(() => ({}));
+    if (!data.ok) {
+      keys.forEach(k => {
+        pendingSaveKeys.add(k);
+        dirtyKeys.add(k);
+      });
+      toast('⚠️ Save failed — retrying…');
+      return;
+    }
 
+    saveFailCount = 0;
+    if (keys.includes('users')) cacheUsers();
     keys.forEach(k => {
       if (!pendingSaveKeys.has(k)) dirtyKeys.delete(k);
     });
   } catch (e) {
-    console.error('Sync error:', e);
     keys.forEach(k => {
       pendingSaveKeys.add(k);
       dirtyKeys.add(k);
@@ -285,6 +317,7 @@ async function flushSave() {
     toast('⚠️ Network error — will retry');
   }
 }
+
 function apiSave(keys, immediate) {
   (keys || ['users', 'posts', 'messages', 'notifs', 'settings']).forEach(k => {
     pendingSaveKeys.add(k);
@@ -351,19 +384,27 @@ function beat() {
   const target = state.user || (state.admin ? 'admin' : null);
   if (!target) return;
   db.presence[target] = now();
+
   fetch('/api/ping', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      'Accept': 'application/json'
+    },
     body: JSON.stringify({ user: target })
-  }).then(r => r.json()).then(d => {
+  }).then(r => {
+    const ct = r.headers.get('content-type') || '';
+    if (!r.ok || !ct.includes('application/json')) return null;
+    return r.json();
+  }).then(d => {
     if (d && d.presence) {
       Object.keys(d.presence).forEach(u => {
         if (!db.presence[u] || d.presence[u] > db.presence[u]) db.presence[u] = d.presence[u];
       });
     }
     refreshBadges();
-    if (state.admin && adminTab === 'dash' && !isTypingIn('panel-body')) renderAdminTab();
   }).catch(() => {});
+
   refreshBadges();
 }
 
@@ -2488,6 +2529,7 @@ let polling = false;
 let lastAdminSnap = '';
 
 async function pollTick() {
+if (document.hidden) return;
   if (polling || (!state.user && !state.admin)) return;
   polling = true;
   try {
