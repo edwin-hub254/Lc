@@ -7,10 +7,13 @@ const DEFAULTS = {
   announcementAt: 0,
   maxImageMB: 1,
   maxImages: 2,
+  maxVideoMB: 0.6,
+  maxVideos: 1,
+  maxVideoSec: 12,
   theme: 'light',
   traffic: { day: '', views: 0, interactions: 0 }
 };
-
+let pendingVideos = [];
 const ALL_DUTIES = {
   moderate_posts: 'Moderate posts',
   moderate_comments: 'Moderate comments',
@@ -535,6 +538,7 @@ function showSection(id) {
   if (id === 'inbox') renderConversations();
   if (id === 'friends') renderFriends();
   if (id === 'profile') renderProfile();
+  if (id === 'post') updateVideoHint();
   window.scrollTo(0, 0);
 }
 
@@ -589,16 +593,203 @@ function renderImgPreview() {
     `<div><img src="${u}"><button onclick="pendingImages.splice(${i},1);renderImgPreview()">✕</button></div>`
   ).join('');
 }
+function dataUrlSize(dataUrl) {
+  const i = String(dataUrl || '').indexOf(',');
+  if (i < 0) return 0;
+  return Math.floor((dataUrl.length - i - 1) * 0.75);
+}
+
+function blobToDataUrl(blob) {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(r.result);
+    r.onerror = () => reject();
+    r.readAsDataURL(blob);
+  });
+}
+
+function getVideoDuration(file) {
+  return new Promise((resolve) => {
+    const v = document.createElement('video');
+    v.preload = 'metadata';
+    const url = URL.createObjectURL(file);
+    v.onloadedmetadata = () => {
+      URL.revokeObjectURL(url);
+      resolve(isFinite(v.duration) ? v.duration : 0);
+    };
+    v.onerror = () => {
+      URL.revokeObjectURL(url);
+      resolve(0);
+    };
+    v.src = url;
+  });
+}
+
+async function compressVideo(file, maxBytes, maxSec) {
+  const duration = await getVideoDuration(file);
+  if (duration > maxSec + 0.6) {
+    throw new Error(`Video too long (${Math.ceil(duration)}s). Max ${maxSec}s`);
+  }
+
+  // If already small enough and short enough, use as-is
+  if (file.size <= maxBytes && duration <= maxSec + 0.3) {
+    const dataUrl = await blobToDataUrl(file);
+    if (dataUrlSize(dataUrl) <= maxBytes) return dataUrl;
+  }
+
+  if (typeof MediaRecorder === 'undefined') {
+    throw new Error('Your browser cannot compress video. Pick a smaller file.');
+  }
+
+  const video = document.createElement('video');
+  video.muted = false;
+  video.playsInline = true;
+  video.preload = 'auto';
+  const srcUrl = URL.createObjectURL(file);
+  video.src = srcUrl;
+
+  await new Promise((res, rej) => {
+    video.onloadeddata = res;
+    video.onerror = () => rej(new Error('Could not read video'));
+  });
+
+  const baseW = video.videoWidth || 480;
+  const baseH = video.videoHeight || 320;
+
+  const scales = [1, 0.75, 0.55, 0.4];
+  const bitrates = [500000, 350000, 220000, 140000];
+  let bestDataUrl = '';
+
+  for (let attempt = 0; attempt < scales.length; attempt++) {
+    const scale = scales[attempt];
+    const targetBitrate = bitrates[attempt];
+
+    const canvas = document.createElement('canvas');
+    const w = Math.max(160, Math.round(baseW * scale));
+    const h = Math.max(120, Math.round(baseH * scale));
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d');
+
+    const stream = canvas.captureStream(24);
+    try {
+      if (video.captureStream) {
+        const vStream = video.captureStream();
+        vStream.getAudioTracks().forEach(t => stream.addTrack(t));
+      }
+    } catch (e) {}
+
+    const mime = MediaRecorder.isTypeSupported('video/webm;codecs=vp8,opus')
+      ? 'video/webm;codecs=vp8,opus'
+      : (MediaRecorder.isTypeSupported('video/webm')
+        ? 'video/webm'
+        : (MediaRecorder.isTypeSupported('video/mp4') ? 'video/mp4' : ''));
+
+    if (!mime) throw new Error('Video recording not supported on this browser');
+
+    const chunks = [];
+    const recorder = new MediaRecorder(stream, {
+      mimeType: mime,
+      videoBitsPerSecond: targetBitrate
+    });
+    recorder.ondataavailable = e => { if (e.data && e.data.size) chunks.push(e.data); };
+
+    const stopped = new Promise(res => { recorder.onstop = res; });
+
+    video.currentTime = 0;
+    recorder.start(200);
+    await video.play().catch(() => {});
+
+    await new Promise(resolve => {
+      const maxPlayMs = Math.min(maxSec, duration || maxSec) * 1000 + 300;
+      const timer = setTimeout(finish, maxPlayMs);
+      function finish() {
+        clearTimeout(timer);
+        resolve();
+      }
+      video.onended = finish;
+      function draw() {
+        if (video.ended || video.currentTime >= maxSec) { finish(); return; }
+        ctx.drawImage(video, 0, 0, w, h);
+        requestAnimationFrame(draw);
+      }
+      draw();
+    });
+
+    try { recorder.stop(); } catch (e) {}
+    await stopped;
+    try { video.pause(); } catch (e) {}
+
+    const blob = new Blob(chunks, { type: mime.split(';')[0] });
+    const dataUrl = await blobToDataUrl(blob);
+    bestDataUrl = dataUrl;
+
+    if (dataUrlSize(dataUrl) <= maxBytes) break;
+  }
+
+  URL.revokeObjectURL(srcUrl);
+  if (!bestDataUrl || dataUrlSize(bestDataUrl) > maxBytes) {
+    throw new Error('Video too large even after compression. Try a shorter clip.');
+  }
+  return bestDataUrl;
+}
+
+async function onPostVideos(e) {
+  const files = Array.from(e.target.files || []);
+  e.target.value = '';
+  if (!files.length) return;
+
+  const maxV = db.settings.maxVideos || 1;
+  const maxMB = db.settings.maxVideoMB || 0.6;
+  const maxSec = db.settings.maxVideoSec || 12;
+
+  if (pendingVideos.length >= maxV) return toast(`Max ${maxV} video per post`);
+
+  const file = files[0];
+  toast('Compressing short video… please wait');
+  try {
+    const dataUrl = await compressVideo(file, maxMB * 1024 * 1024, maxSec);
+    pendingVideos.push(dataUrl);
+    renderVideoPreview();
+    toast('Video ready 🎬');
+  } catch (err) {
+    toast(err.message || 'Could not process video');
+  }
+}
+
+function renderVideoPreview() {
+  const el = document.getElementById('video-preview');
+  if (!el) return;
+  el.innerHTML = pendingVideos.map((src, i) => `
+    <div class="video-preview-item">
+      <video src="${src}" controls playsinline muted></video>
+      <button type="button" onclick="pendingVideos.splice(${i},1);renderVideoPreview()">✕</button>
+    </div>
+  `).join('');
+}
+
+function updateVideoHint() {
+  const hint = document.getElementById('video-limit-hint');
+  if (!hint) return;
+  const maxV = db.settings.maxVideos || 1;
+  const maxMB = db.settings.maxVideoMB || 0.6;
+  const maxSec = db.settings.maxVideoSec || 12;
+  hint.textContent = `🎬 Add short video — max ${maxV}, ≤ ${maxSec}s, auto-compressed ≤ ${maxMB} MB`;
+}
 
 function createPost() {
   if (!state.user) return toast('Login first');
   const text = document.getElementById('post-text').value.trim();
   const anon = document.getElementById('post-anon').checked;
-  if (!text && !pendingImages.length) return toast('Write something or add a photo');
+  if (!text && !pendingImages.length && !pendingVideos.length) {
+    return toast('Write something or add a photo/video');
+  }
 
   db.posts.unshift({
     id: uid(), author: state.user, anonymous: anon, text,
-    images: pendingImages.slice(), createdAt: now(),
+    images: pendingImages.slice(),
+    videos: pendingVideos.slice(),
+    createdAt: now(),
     likes: [], comments: [], hidden: false
   });
   trackTraffic('interaction');
@@ -606,7 +797,9 @@ function createPost() {
   document.getElementById('post-text').value = '';
   document.getElementById('post-anon').checked = false;
   pendingImages = [];
+  pendingVideos = [];
   renderImgPreview();
+  renderVideoPreview();
   toast(anon ? 'Posted anonymously 🌸' : 'Posted 🌸');
   showSection('feed');
 }
@@ -662,6 +855,7 @@ function renderPost(p) {
   const likes = Array.isArray(p.likes) ? p.likes : [];
   const comments = Array.isArray(p.comments) ? p.comments : [];
   const images = Array.isArray(p.images) ? p.images : [];
+const videos = Array.isArray(p.videos) ? p.videos : [];
   const liked = viewer && likes.includes(viewer);
   const open = !!(state.openComments && state.openComments[p.id]);
   const canReveal = canRevealNow();
@@ -688,6 +882,7 @@ function renderPost(p) {
       </div>
       ${p.text ? `<div class="post-text">${esc(p.text)}</div>` : ''}
       ${images.length ? `<div class="post-images">${images.map(i => `<img src="${i}" onclick="openLightbox(this.src)">`).join('')}</div>` : ''}
+${videos.length ? `<div class="post-videos">${videos.map(v => `<video src="${v}" controls playsinline preload="metadata"></video>`).join('')}</div>` : ''}
       <div class="post-actions">
         <button class="act ${liked ? 'on' : ''}" onclick="toggleLike('${p.id}')">${liked ? '❤️' : '🤍'} ${likes.length}</button>
         <button class="act" onclick="state.openComments['${p.id}']=!state.openComments['${p.id}'];refreshPost('${p.id}')">💬 ${comments.length}</button>
@@ -1131,6 +1326,7 @@ function renderFriends() {
   const me = db.users[meId];
   const on = onlineUsers();
   const reqs = me.friendRequests || [];
+  const friends = me.friends || [];
   const sentReqs = Object.keys(db.users).filter(u =>
     u !== meId && (db.users[u].friendRequests || []).includes(meId)
   );
@@ -1158,7 +1354,7 @@ function renderFriends() {
   const sentHTML = sentReqs.length ? `
     <div style="margin-bottom:14px">
       <div style="font-size:.8rem;font-weight:600;color:var(--muted);margin-bottom:8px">
-        ⏳ Sent Requests
+        ⏳ Sent Requests (${sentReqs.length})
       </div>
       ${sentReqs.map(u => `
         <div class="conv-item" onclick="openUserProfile('${u}')">
@@ -1172,22 +1368,34 @@ function renderFriends() {
       `).join('')}
     </div>` : '';
 
-  const list = (me.friends || []).map(f => `
-    <div class="conv-item">
-      <div onclick="openUserProfile('${f}')" style="display:flex;gap:10px;align-items:center;flex:1;cursor:pointer">
-        ${avatarHTML(f)}
-        <div class="conv-meta">
-          <div class="conv-name">${esc(displayNameOf(f))}</div>
-          <div class="conv-sub">@${esc(f)} ${on.includes(f) ? '• 🟢 online' : ''}</div>
+  const listHTML = friends.length ? friends.map(f => {
+    const fu = db.users[f];
+    if (!fu) return '';
+    return `
+      <div class="conv-item">
+        <div onclick="openUserProfile('${f}')" style="display:flex;gap:10px;align-items:center;flex:1;cursor:pointer">
+          ${avatarHTML(f)}
+          <div class="conv-meta">
+            <div class="conv-name">${esc(displayNameOf(f))} ${on.includes(f) ? '• 🟢 online' : ''}</div>
+            <div class="conv-sub">@${esc(f)} • 📍 ${esc(fu.location || 'Unknown')}</div>
+          </div>
         </div>
+        <button class="btn btn-primary btn-xs" onclick="showSection('inbox');openChat('${f}')">Message</button>
       </div>
-      <button class="btn btn-primary btn-xs" onclick="showSection('inbox');openChat('${f}')">Message</button>
-    </div>
-  `).join('');
+    `;
+  }).join('') : '<div class="empty">No friends yet.<br>Search a username above and send a request 💗</div>';
 
-  document.getElementById('friends-list').innerHTML =
-    reqHTML + sentHTML + (list || '<div class="empty">No friends yet.<br>Search a username above and send a request 💗</div>');
+  document.getElementById('friends-list').innerHTML = `
+    ${reqHTML}
+    ${sentHTML}
+    <div style="display:flex;justify-content:space-between;align-items:center;margin:14px 0 8px">
+      <div style="font-size:.85rem;font-weight:600;color:var(--plum)">👭 My Friends (${friends.length})</div>
+      <button class="btn btn-ghost btn-xs" onclick="shareApp()">📤 Share App</button>
+    </div>
+    ${listHTML}
+  `;
 }
+
 function openUserProfile(username) {
   if (!username) return;
   const viewer = actorId();
@@ -1218,10 +1426,12 @@ function openUserProfile(username) {
 
   let actions = '';
   if (isMe) {
-    actions = `
-      <button class="btn btn-primary btn-sm" onclick="closeModal();showSection('profile')">👤 My Profile</button>
-      <button class="btn btn-ghost btn-sm" onclick="closeModal();openEditProfile()">✏️ Edit Profile</button>
-    `;
+actions = `
+  <button class="btn btn-primary btn-sm" onclick="closeModal();showSection('profile')">👤 My Profile</button>
+  <button class="btn btn-ghost btn-sm" onclick="closeModal();openEditProfile()">✏️ Edit Profile</button>
+  <button class="btn btn-ghost btn-sm" onclick="closeModal();showMyFriendsModal()">👭 My Friends</button>
+  <button class="btn btn-ghost btn-sm" onclick="closeModal();shareApp()">📤 Share App</button>
+`;
   } else {
     let friendBtn = '';
     if (state.admin || viewer === 'admin') {
@@ -1238,11 +1448,13 @@ function openUserProfile(username) {
     } else {
       friendBtn = `<button class="btn btn-primary btn-sm" onclick="sendFriendRequest('${username}', true)">➕ ADD FRIEND</button>`;
     }
-    actions = `
-      ${friendBtn}
-      <button class="btn btn-ghost btn-sm" onclick="messageFromProfile('${username}')">💬 Message</button>
-      <button class="btn btn-ghost btn-sm" onclick="closeModal()">Close</button>
-    `;
+    const fCount = (u.friends || []).length;
+actions = `
+  ${friendBtn}
+  <button class="btn btn-ghost btn-sm" onclick="messageFromProfile('${username}')">💬 Message</button>
+  <button class="btn btn-ghost btn-sm" onclick="showUserFriendsModal('${username}')">👭 Friends (${fCount})</button>
+  <button class="btn btn-ghost btn-sm" onclick="closeModal()">Close</button>
+`;
   }
 
   openModal(`
@@ -1276,15 +1488,35 @@ function renderProfile() {
   const me = db.users[state.user];
   if (!me) return;
   const posts = db.posts.filter(p => p.author === state.user && !p.hidden);
+  const friendsCount = (me.friends || []).length;
+
   document.getElementById('profile-avatar').innerHTML = avatarHTML(state.user, 'big');
   document.getElementById('profile-name').textContent = me.displayName || state.user;
   document.getElementById('profile-handle').textContent = '@' + state.user;
   document.getElementById('profile-bio').textContent = me.bio || '';
   document.getElementById('profile-location').textContent = me.location ? '📍 ' + me.location : '';
   document.getElementById('stat-posts').textContent = posts.length;
-  document.getElementById('stat-friends').textContent = (me.friends || []).length;
-}
+  document.getElementById('stat-friends').textContent = friendsCount;
 
+  const statFriends = document.getElementById('stat-friends');
+  if (statFriends) {
+    statFriends.style.cursor = 'pointer';
+    statFriends.onclick = showMyFriendsModal;
+  }
+
+  let extra = document.getElementById('profile-extra-actions');
+  if (!extra) {
+    extra = document.createElement('div');
+    extra.id = 'profile-extra-actions';
+    extra.style.cssText = 'display:flex;gap:8px;flex-wrap:wrap;justify-content:center;margin-top:12px;width:100%';
+    const card = document.querySelector('#profile .profile-card');
+    if (card) card.insertBefore(extra, card.querySelector('.file-drop'));
+  }
+  extra.innerHTML = `
+    <button class="btn btn-ghost btn-sm" onclick="showMyFriendsModal()">👭 My Friends (${friendsCount})</button>
+    <button class="btn btn-ghost btn-sm" onclick="shareApp()">📤 Share App</button>
+  `;
+}
 function openEditProfile() {
   if (!state.user) return toast('Login to edit profile');
   const me = db.users[state.user];
@@ -1328,6 +1560,122 @@ function saveProfileEdits() {
   renderProfile();
   renderHeaderAvatar();
   toast('Profile updated 🌸');
+}
+async function shareApp() {
+  const url = window.location.origin || 'https://ladiescorner.pages.dev';
+  const shareText = `🌸 Join me on Ladies Corner — Safe haven for ladies!\n${url}`;
+  if (navigator.share) {
+    try {
+      await navigator.share({ title: 'Ladies Corner', text: 'Safe haven for ladies 🌸', url });
+      return;
+    } catch (e) {}
+  }
+  copyShareLink(url);
+}
+
+function copyShareLink(url) {
+  const link = url || window.location.origin || 'https://ladiescorner.pages.dev';
+  const text = `🌸 Join me on Ladies Corner — Safe haven for ladies!\n${link}`;
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(() => {
+      toast('Invite link copied! Share with your sisters 🌸');
+      closeModal();
+    }).catch(() => showShareModal(link));
+  } else {
+    showShareModal(link);
+  }
+}
+
+function showShareModal(link) {
+  const url = link || window.location.origin || 'https://ladiescorner.pages.dev';
+  openModal(`
+    <h3>📤 Share Ladies Corner</h3>
+    <p class="modal-sub">Copy this link and invite your friends:</p>
+    <input type="text" value="${esc(url)}" readonly onclick="this.select()">
+    <p class="pass-hint">Message: "Join me on Ladies Corner — Safe haven for ladies! ${esc(url)}"</p>
+    <div class="modal-actions">
+      <button class="btn btn-primary" onclick="copyShareLink('${esc(url)}')">Copy Link</button>
+      <button class="btn btn-ghost" onclick="closeModal()">Close</button>
+    </div>
+  `);
+}
+
+function showMyFriendsModal() {
+  if (!state.user || !db.users[state.user]) return toast('Login first');
+  const me = db.users[state.user];
+  const friends = me.friends || [];
+  const on = onlineUsers();
+
+  const rows = friends.map(f => {
+    const fu = db.users[f];
+    if (!fu) return '';
+    return `
+      <div class="conv-item" style="margin-bottom:8px">
+        <div onclick="closeModal();openUserProfile('${f}')" style="display:flex;gap:10px;align-items:center;flex:1;cursor:pointer">
+          ${avatarHTML(f)}
+          <div class="conv-meta">
+            <div class="conv-name">${esc(displayNameOf(f))} ${on.includes(f) ? '🟢' : ''}</div>
+            <div class="conv-sub">@${esc(f)} • 📍 ${esc(fu.location || 'Unknown')}</div>
+          </div>
+        </div>
+        <button class="btn btn-primary btn-xs" onclick="closeModal();showSection('inbox');openChat('${f}')">Chat</button>
+      </div>
+    `;
+  }).join('');
+
+  openModal(`
+    <h3>👭 My Friends (${friends.length})</h3>
+    <p class="modal-sub">Tap a friend to view profile or chat</p>
+    <div style="max-height:55vh;overflow-y:auto">${rows || '<div class="empty">No friends yet. Go to Friends tab to add sisters 💗</div>'}</div>
+    <div class="modal-actions" style="margin-top:12px">
+      <button class="btn btn-primary" onclick="closeModal();showSection('friends')">Manage Friends</button>
+      <button class="btn btn-ghost" onclick="closeModal()">Close</button>
+    </div>
+  `);
+}
+
+function showUserFriendsModal(username) {
+  const u = db.users[username];
+  if (!u) return toast('User not found');
+  const friends = u.friends || [];
+  const on = onlineUsers();
+
+  const rows = friends.map(f => {
+    const fu = db.users[f];
+    if (!fu) return '';
+    return `
+      <div class="conv-item" onclick="openUserProfile('${f}')">
+        ${avatarHTML(f)}
+        <div class="conv-meta">
+          <div class="conv-name">${esc(displayNameOf(f))} ${on.includes(f) ? '🟢' : ''}</div>
+          <div class="conv-sub">@${esc(f)} • 📍 ${esc(fu.location || 'Unknown')}</div>
+        </div>
+      </div>
+    `;
+  }).join('');
+
+  openModal(`
+    <h3>👭 ${esc(displayNameOf(username))}'s Friends (${friends.length})</h3>
+    <div style="max-height:55vh;overflow-y:auto;margin-top:10px">
+      ${rows || '<div class="empty">No friends yet</div>'}
+    </div>
+    <div class="modal-actions" style="margin-top:12px">
+      <button class="btn btn-ghost" onclick="openUserProfile('${username}')">Back to Profile</button>
+      <button class="btn btn-ghost" onclick="closeModal()">Close</button>
+    </div>
+  `);
+}
+
+function removeFriend(friendUsername) {
+  if (!state.user || !db.users[state.user]) return;
+  const me = db.users[state.user];
+  const them = db.users[friendUsername];
+  me.friends = (me.friends || []).filter(f => f !== friendUsername);
+  if (them) them.friends = (them.friends || []).filter(f => f !== state.user);
+  apiSave(['users'], true);
+  toast('Removed @' + friendUsername);
+  showMyFriendsModal();
+  if (state.activeSection === 'friends') renderFriends();
 }
 function openAdminPanel() {
   document.getElementById('app').classList.add('hidden');
@@ -1750,7 +2098,10 @@ function tabMod() {
                     <div class="people-sub">@${esc(u)}</div>
                   </div>
                 </div>
-                ${unread ? `<button class="btn btn-xs" onclick="markThreadRead('${u}')">Mark read</button>` : ''}
+                <div class="adm-compact-actions">
+                  ${unread ? `<button class="btn" onclick="markThreadRead('${u}')">Mark read</button>` : ''}
+                  <button class="btn btn-danger" onclick="deleteThread('${u}')">Clear thread</button>
+                </div>
               </div>
               <div class="adm-comments">
                 ${list.map(m => `
@@ -1758,6 +2109,7 @@ function tabMod() {
                     <strong>${m.from === 'admin' ? 'Admin' : esc(displayNameOf(m.from))}</strong>
                     <span class="adm-text">${esc(m.text)}</span>
                     <span class="adm-time">${timeAgo(m.createdAt)}</span>
+                    <button class="btn btn-xs btn-danger" onclick="deleteMessage('${m.id}')">🗑️</button>
                   </div>
                 `).join('')}
               </div>
@@ -1770,6 +2122,23 @@ function tabMod() {
         }).join('') : '<div class="empty">No admin messages yet</div>'}
       </div>
     `;
+
+    const privateMsgs = db.messages.filter(m => m.from !== 'admin' && m.to !== 'admin');
+    if (privateMsgs.length) {
+      inboxHTML += `
+        <div class="adm-card">
+          <h3>🔒 All Private Chats (${privateMsgs.length})</h3>
+          ${privateMsgs.slice().reverse().map(m => `
+            <div class="adm-comment" style="margin-bottom:6px">
+              <strong>${esc(displayNameOf(m.from))} → ${esc(displayNameOf(m.to))}</strong>
+              <span class="adm-text">${esc(m.text)}</span>
+              <span class="adm-time">${timeAgo(m.createdAt)}</span>
+              <button class="btn btn-xs btn-danger" onclick="deleteMessage('${m.id}')">🗑️</button>
+            </div>
+          `).join('')}
+        </div>
+      `;
+    }
   }
 
   let modHTML = '';
@@ -1817,6 +2186,23 @@ function tabMod() {
 
   return inboxHTML + modHTML || '<div class="adm-card"><div class="empty">No permissions assigned</div></div>';
 }
+function deleteMessage(msgId) {
+  if (!state.admin) return toast('Admin only');
+  db.messages = db.messages.filter(m => m.id !== msgId);
+  apiSave(['messages'], true);
+  renderAdminTab();
+  toast('Message deleted 🗑️');
+}
+
+function deleteThread(username) {
+  if (!state.admin) return toast('Admin only');
+  db.messages = db.messages.filter(m =>
+    !((m.from === username && m.to === 'admin') || (m.from === 'admin' && m.to === username))
+  );
+  apiSave(['messages'], true);
+  renderAdminTab();
+  toast('Thread cleared');
+}
 
 function markThreadRead(u) {
   db.messages.forEach(m => { if (m.from === u && m.to === 'admin') m.read = true; });
@@ -1836,6 +2222,28 @@ function replyAdmin(u) {
   apiSave(['messages', 'notifs', 'settings'], true);
   renderAdminPanel();
   toast('Reply sent to @' + u);
+}
+function deleteMessage(msgId) {
+  if (!state.admin) return toast('Admin only');
+  const isSuper = state.admin.type === 'super';
+  const d = isSuper ? ALL_DUTIES : (db.users[state.admin.username]?.duties || {});
+  if (!isSuper && !d.reply_inbox && !d.moderate_posts) {
+    return toast('No permission to delete messages');
+  }
+  db.messages = db.messages.filter(m => m.id !== msgId);
+  apiSave(['messages'], true);
+  renderAdminTab();
+  toast('Message deleted 🗑️');
+}
+
+function deleteThread(username) {
+  if (!state.admin) return toast('Admin only');
+  db.messages = db.messages.filter(m =>
+    !((m.from === username && m.to === 'admin') || (m.from === 'admin' && m.to === username))
+  );
+  apiSave(['messages'], true);
+  renderAdminTab();
+  toast('Thread with @' + username + ' cleared');
 }
 function tabSettings() {
   const s = db.settings;
@@ -1858,13 +2266,24 @@ function tabSettings() {
     </div>
 
     <div class="adm-card">
-      <h3>⚙️ Platform Limits</h3>
+      <h3>⚙️ Photos & Videos Limits</h3>
       <label class="adm-time">Max photos per post</label>
       <input type="number" id="set-mi" min="1" max="4" value="${s.maxImages || 2}">
-      <label class="adm-time">Compression target (MB)</label>
+      <label class="adm-time">Photo compression target (MB)</label>
       <input type="number" id="set-mb" min="0.2" max="5" step="0.1" value="${s.maxImageMB || 1}">
+
+      <label class="adm-time" style="margin-top:8px">Max videos per post</label>
+      <input type="number" id="set-mv" min="1" max="3" value="${s.maxVideos || 1}">
+      <label class="adm-time">Max video size after compression (MB)</label>
+      <input type="number" id="set-vmb" min="0.2" max="3" step="0.1" value="${s.maxVideoMB || 0.6}">
+      <label class="adm-time">Max short-video length (seconds)</label>
+      <input type="number" id="set-vsec" min="3" max="30" value="${s.maxVideoSec || 12}">
+
+      <p class="adm-time" style="margin-top:6px">
+        Tip: keep videos ≤ 0.8 MB so total posts stay inside D1 row limits.
+      </p>
       <div class="adm-actions">
-        <button class="btn btn-xs btn-primary" onclick="saveLimits()">Save</button>
+        <button class="btn btn-xs btn-primary" onclick="saveLimits()">Save limits</button>
       </div>
     </div>
 
@@ -1900,10 +2319,18 @@ function saveMasterPass() {
 function saveLimits() {
   const mi = parseInt(document.getElementById('set-mi').value, 10);
   const mb = parseFloat(document.getElementById('set-mb').value);
+  const mv = parseInt(document.getElementById('set-mv').value, 10);
+  const vmb = parseFloat(document.getElementById('set-vmb').value);
+  const vsec = parseInt(document.getElementById('set-vsec').value, 10);
+
   if (mi >= 1 && mi <= 4) db.settings.maxImages = mi;
   if (mb >= 0.2 && mb <= 5) db.settings.maxImageMB = mb;
+  if (mv >= 1 && mv <= 3) db.settings.maxVideos = mv;
+  if (vmb >= 0.2 && vmb <= 3) db.settings.maxVideoMB = vmb;
+  if (vsec >= 3 && vsec <= 30) db.settings.maxVideoSec = vsec;
+
   apiSave(['settings'], true);
-  toast('Platform limits saved');
+  toast('Photo & video limits saved');
 }
 function isTypingIn(containerId) {
   const ae = document.activeElement;
@@ -1972,6 +2399,7 @@ function boot() {
   document.getElementById('bell-btn')?.addEventListener('click', openNotifications);
   document.getElementById('online-btn')?.addEventListener('click', showOnline);
   document.getElementById('post-images')?.addEventListener('change', onPostImages);
+  document.getElementById('post-videos')?.addEventListener('change', onPostVideos);
   document.getElementById('profile-upload')?.addEventListener('change', onProfileUpload);
   document.getElementById('add-friend-input')?.addEventListener('keydown', e => {
     if (e.key === 'Enter') { e.preventDefault(); addFriend(); }

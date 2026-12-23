@@ -118,15 +118,18 @@
     <h2 class="sec-title">Share something</h2>
     <div class="composer-card">
       <textarea id="post-text" placeholder="What's on your mind, sister?"></textarea>
-      <div id="img-preview" class="img-preview"></div>
-      <label class="file-drop">
-        <input type="file" id="post-images" accept="image/*" multiple>
-        <span>📷 Add photos — max 2, auto-compressed ≤ 1 MB</span>
-      </label>
-      <label class="anon-check">
-        <input type="checkbox" id="post-anon">
-        <span>Post anonymously</span>
-      </label>
+     <div id="img-preview" class="img-preview"></div>
+<div id="video-preview" class="video-preview"></div>
+
+<label class="file-drop">
+  <input type="file" id="post-images" accept="image/*" multiple>
+  <span>📷 Add photos — auto-compressed</span>
+</label>
+
+<label class="file-drop">
+  <input type="file" id="post-videos" accept="video/*">
+  <span id="video-limit-hint">🎬 Add short video (max 1, auto-compressed)</span>
+</label>
       <button class="btn btn-primary btn-block" id="post-btn" onclick="createPost()">Post to timeline</button>
     </div>
   </section>
