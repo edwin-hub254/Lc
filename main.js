@@ -7,13 +7,13 @@ const DEFAULTS = {
   announcementAt: 0,
   maxImageMB: 1,
   maxImages: 2,
-  maxVideoMB: 0.5,
+  maxVideoMB: 3,
   maxVideos: 1,
-  maxVideoSec: 12,
+  maxVideoSec: 30,
   theme: 'light',
   traffic: { day: '', views: 0, interactions: 0 }
 };
-let pendingVideos = [];
+
 const ALL_DUTIES = {
   moderate_posts: 'Moderate posts',
   moderate_comments: 'Moderate comments',
@@ -29,8 +29,7 @@ const ALL_DUTIES = {
 
 const db = {
   users: {}, posts: [], messages: [], notifs: [],
-  settings: Object.assign({}, DEFAULTS),
-  presence: {}
+  settings: Object.assign({}, DEFAULTS), presence: {}
 };
 
 const state = {
@@ -40,15 +39,19 @@ const state = {
 };
 
 let pendingImages = [];
+let pendingVideos = [];
 let adminTab = 'dash';
 let commentDrafts = {};
 let lastSnap = '';
+let lastFeedSnap = '';
 let lastPopupAt = 0;
 let pendingSaveKeys = new Set();
 let dirtyKeys = new Set();
 let saveTimer = null;
+let retryTimer = null;
 let trafficTimer = null;
 let peopleFilter = '';
+let polling = false;
 function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 6); }
 function now() { return Date.now(); }
 
@@ -90,7 +93,7 @@ function closeModal() {
 function openLightbox(src) {
   openModal(`
     <div style="text-align:center">
-      <img src="${src}" alt="Full photo"
+      <img src="${src}" alt="Photo"
         style="width:100%;max-height:76vh;object-fit:contain;border-radius:14px;display:block;margin:0 auto">
       <div class="modal-actions" style="margin-top:12px">
         <button class="btn btn-ghost" onclick="closeModal()">Close</button>
@@ -99,11 +102,16 @@ function openLightbox(src) {
   `);
   document.getElementById('modal-box').classList.add('img-modal');
 }
+
 function injectAdminCSS() {
   if (document.getElementById('lc-admin-compact-css')) return;
   const st = document.createElement('style');
   st.id = 'lc-admin-compact-css';
   st.textContent = `
+    .fb-composer{display:flex;align-items:center;gap:10px;background:var(--card);border:1px solid var(--line);border-radius:20px;padding:12px 14px;margin-bottom:16px;box-shadow:var(--shadow-sm);cursor:pointer}
+    .fb-composer-prompt{flex:1;background:var(--cream);border-radius:20px;padding:11px 15px;color:var(--muted);font-size:.88rem}
+    .post-share-btn{margin-left:auto}
+    .profile-posts{margin-top:18px;display:flex;flex-direction:column;gap:12px}
     .dash-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin-bottom:10px}
     .stat-tile{background:#26152b;border:1px solid #452a4d;border-radius:12px;padding:10px 12px}
     .stat-tile b{display:block;font-size:1.25rem;color:#ffb0cd;line-height:1.1}
@@ -131,6 +139,62 @@ function injectAdminCSS() {
   `;
   document.head.appendChild(st);
 }
+function setCookie(name, value, days) {
+  const secure = location.protocol === 'https:' ? '; Secure' : '';
+  const exp = days ? '; max-age=' + (days * 86400) : '; max-age=0';
+  document.cookie = name + '=' + encodeURIComponent(value || '') + '; path=/' + exp + '; SameSite=Lax' + secure;
+}
+function readCookie(name) {
+  const m = document.cookie.match(new RegExp('(?:^|;\\s*)' + name + '=([^;]+)'));
+  return m ? decodeURIComponent(m[1]) : null;
+}
+function saveSession(username) {
+  if (!username) return;
+  try { localStorage.setItem('lc_session_user', username); } catch (e) {}
+  try { sessionStorage.setItem('lc_session_user', username); } catch (e) {}
+  setCookie('lc_session_user', username, 30);
+}
+function getSession() {
+  let u = null;
+  try { u = localStorage.getItem('lc_session_user'); } catch (e) {}
+  if (!u) { try { u = sessionStorage.getItem('lc_session_user'); } catch (e) {} }
+  if (!u) u = readCookie('lc_session_user');
+  return u || null;
+}
+function clearSession() {
+  try { localStorage.removeItem('lc_session_user'); } catch (e) {}
+  try { sessionStorage.removeItem('lc_session_user'); } catch (e) {}
+  setCookie('lc_session_user', '', 0);
+}
+function saveAdminSession(admin) {
+  if (!admin) return;
+  const val = JSON.stringify(admin);
+  try { localStorage.setItem('lc_session_admin', val); } catch (e) {}
+  try { sessionStorage.setItem('lc_session_admin', val); } catch (e) {}
+  setCookie('lc_session_admin', val, 7);
+}
+function getAdminSession() {
+  let raw = null;
+  try { raw = localStorage.getItem('lc_session_admin'); } catch (e) {}
+  if (!raw) { try { raw = sessionStorage.getItem('lc_session_admin'); } catch (e) {} }
+  if (!raw) raw = readCookie('lc_session_admin');
+  if (!raw) return null;
+  try { return JSON.parse(raw); } catch (e) { return null; }
+}
+function clearAdminSession() {
+  try { localStorage.removeItem('lc_session_admin'); } catch (e) {}
+  try { sessionStorage.removeItem('lc_session_admin'); } catch (e) {}
+  setCookie('lc_session_admin', '', 0);
+}
+function cacheUsers() {
+  try { localStorage.setItem('lc_cache_users', JSON.stringify(db.users || {})); } catch (e) {}
+}
+function getCachedUsers() {
+  try {
+    const raw = localStorage.getItem('lc_cache_users');
+    return raw ? JSON.parse(raw) : {};
+  } catch (e) { return {}; }
+}
 
 function applyTheme(theme) {
   document.documentElement.setAttribute('data-theme', theme === 'dark' ? 'dark' : 'light');
@@ -144,71 +208,6 @@ function toggleTheme() {
   apiSave(['settings']);
 }
 
-function setCookie(name, value, days) {
-  const secure = location.protocol === 'https:' ? '; Secure' : '';
-  const exp = days ? '; max-age=' + (days * 86400) : '; max-age=0';
-  document.cookie = name + '=' + encodeURIComponent(value || '') + '; path=/' + exp + '; SameSite=Lax' + secure;
-}
-
-function readCookie(name) {
-  const m = document.cookie.match(new RegExp('(?:^|;\\s*)' + name + '=([^;]+)'));
-  return m ? decodeURIComponent(m[1]) : null;
-}
-
-function saveSession(username) {
-  if (!username) return;
-  try { localStorage.setItem('lc_session_user', username); } catch (e) {}
-  try { sessionStorage.setItem('lc_session_user', username); } catch (e) {}
-  setCookie('lc_session_user', username, 30);
-}
-
-function getSession() {
-  let u = null;
-  try { u = localStorage.getItem('lc_session_user'); } catch (e) {}
-  if (!u) { try { u = sessionStorage.getItem('lc_session_user'); } catch (e) {} }
-  if (!u) u = readCookie('lc_session_user');
-  return u || null;
-}
-
-function clearSession() {
-  try { localStorage.removeItem('lc_session_user'); } catch (e) {}
-  try { sessionStorage.removeItem('lc_session_user'); } catch (e) {}
-  setCookie('lc_session_user', '', 0);
-}
-
-function saveAdminSession(admin) {
-  if (!admin) return;
-  const val = JSON.stringify(admin);
-  try { localStorage.setItem('lc_session_admin', val); } catch (e) {}
-  try { sessionStorage.setItem('lc_session_admin', val); } catch (e) {}
-  setCookie('lc_session_admin', val, 7);
-}
-
-function getAdminSession() {
-  let raw = null;
-  try { raw = localStorage.getItem('lc_session_admin'); } catch (e) {}
-  if (!raw) { try { raw = sessionStorage.getItem('lc_session_admin'); } catch (e) {} }
-  if (!raw) raw = readCookie('lc_session_admin');
-  if (!raw) return null;
-  try { return JSON.parse(raw); } catch (e) { return null; }
-}
-
-function clearAdminSession() {
-  try { localStorage.removeItem('lc_session_admin'); } catch (e) {}
-  try { sessionStorage.removeItem('lc_session_admin'); } catch (e) {}
-  setCookie('lc_session_admin', '', 0);
-}
-
-function cacheUsers() {
-  try { localStorage.setItem('lc_cache_users', JSON.stringify(db.users || {})); } catch (e) {}
-}
-
-function getCachedUsers() {
-  try {
-    const raw = localStorage.getItem('lc_cache_users');
-    return raw ? JSON.parse(raw) : {};
-  } catch (e) { return {}; }
-}
 async function apiLoad() {
   const cachedUsers = getCachedUsers();
   if (Object.keys(db.users || {}).length === 0 && Object.keys(cachedUsers).length) {
@@ -220,7 +219,6 @@ async function apiLoad() {
       headers: { 'Accept': 'application/json' },
       cache: 'no-store'
     });
-
     const ct = r.headers.get('content-type') || '';
     if (!r.ok || !ct.includes('application/json')) {
       state.online = false;
@@ -252,16 +250,9 @@ async function apiLoad() {
   applyTheme(db.settings.theme || 'light');
 }
 
-function safeErrorText(txt, fallback) {
-  const s = String(txt || '').replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
-  if (!s) return fallback || 'Server busy — please retry';
-  return s.length > 90 ? s.slice(0, 90) + '…' : s;
-}
-
-let saveFailCount = 0;
-
 async function flushSave() {
   clearTimeout(saveTimer);
+  clearTimeout(retryTimer);
   if (!pendingSaveKeys.size) return;
 
   const keys = Array.from(pendingSaveKeys);
@@ -272,49 +263,26 @@ async function flushSave() {
   try {
     const r = await fetch('/api/sync', {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Accept': 'application/json'
-      },
+      headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
       body: JSON.stringify(payload)
     });
-
     const ct = r.headers.get('content-type') || '';
-
     if (!r.ok || !ct.includes('application/json')) {
-      const txt = await r.text().catch(() => '');
-      saveFailCount++;
-      keys.forEach(k => {
-        pendingSaveKeys.add(k);
-        dirtyKeys.add(k);
-      });
-      if (saveFailCount === 1 || saveFailCount % 5 === 0) {
-        toast('⚠️ Server busy, retrying…');
-      }
+      keys.forEach(k => { pendingSaveKeys.add(k); dirtyKeys.add(k); });
+      retryTimer = setTimeout(flushSave, 3500);
       return;
     }
-
     const data = await r.json().catch(() => ({}));
     if (!data.ok) {
-      keys.forEach(k => {
-        pendingSaveKeys.add(k);
-        dirtyKeys.add(k);
-      });
-      toast('⚠️ Save failed — retrying…');
+      keys.forEach(k => { pendingSaveKeys.add(k); dirtyKeys.add(k); });
+      retryTimer = setTimeout(flushSave, 3500);
       return;
     }
-
-    saveFailCount = 0;
     if (keys.includes('users')) cacheUsers();
-    keys.forEach(k => {
-      if (!pendingSaveKeys.has(k)) dirtyKeys.delete(k);
-    });
+    keys.forEach(k => { if (!pendingSaveKeys.has(k)) dirtyKeys.delete(k); });
   } catch (e) {
-    keys.forEach(k => {
-      pendingSaveKeys.add(k);
-      dirtyKeys.add(k);
-    });
-    toast('⚠️ Network error — will retry');
+    keys.forEach(k => { pendingSaveKeys.add(k); dirtyKeys.add(k); });
+    retryTimer = setTimeout(flushSave, 3500);
   }
 }
 
@@ -323,11 +291,10 @@ function apiSave(keys, immediate) {
     pendingSaveKeys.add(k);
     dirtyKeys.add(k);
   });
-  if (immediate) {
-    flushSave();
-  } else {
+  if (immediate) flushSave();
+  else {
     clearTimeout(saveTimer);
-    saveTimer = setTimeout(flushSave, 45);
+    saveTimer = setTimeout(flushSave, 60);
   }
 }
 function todayKey() {
@@ -387,10 +354,7 @@ function beat() {
 
   fetch('/api/ping', {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'Accept': 'application/json'
-    },
+    headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
     body: JSON.stringify({ user: target })
   }).then(r => {
     const ct = r.headers.get('content-type') || '';
@@ -433,6 +397,7 @@ function showOnline() {
     <div class="modal-actions"><button class="btn btn-ghost" onclick="closeModal()">Close</button></div>
   `);
 }
+
 function isValidRealName(name) {
   const n = String(name || '').trim();
   if (n.length < 4 || n.length > 60) return false;
@@ -500,6 +465,7 @@ function register() {
     muted: false, banned: false,
     createdAt: now(), lastActive: now()
   };
+  cacheUsers();
   trackTraffic('interaction');
   apiSave(['users', 'settings'], true);
   toast('Welcome to Ladies Corner 🌸');
@@ -524,7 +490,6 @@ function login() {
   cacheUsers();
   trackTraffic('interaction');
   apiSave(['users', 'settings'], true);
-
   enterApp();
 }
 
@@ -556,112 +521,6 @@ function logout() {
 function renderHeaderAvatar() {
   const el = document.getElementById('hdr-avatar');
   if (el && state.user) el.innerHTML = avatarHTML(state.user, '');
-}
-
-document.addEventListener('visibilitychange', () => {
-  if (!document.hidden && (state.user || state.admin)) {
-    beat();
-    pollTick();
-  }
-});
-function onLogoTap(e) {
-  if (e) e.preventDefault();
-  state.logoTaps++;
-  clearTimeout(state.logoTimer);
-  state.logoTimer = setTimeout(() => { state.logoTaps = 0; }, 1200);
-  if (state.logoTaps >= 6) {
-    state.logoTaps = 0;
-    openSuperLogin();
-  }
-}
-
-function openSuperLogin() {
-  openModal(`
-    <h3>Founder Access</h3>
-    <p class="modal-sub">Super Admin login</p>
-    <input type="text" id="super-user" placeholder="Super admin email" value="${esc(db.settings.superUser)}">
-    <input type="password" id="super-pass" placeholder="Password">
-    <div class="modal-actions">
-      <button class="btn btn-ghost" onclick="closeModal()">Cancel</button>
-      <button class="btn btn-primary" onclick="superLogin()">Unlock</button>
-    </div>
-  `);
-  setTimeout(() => document.getElementById('super-pass')?.focus(), 80);
-}
-
-function superLogin() {
-  const u = (document.getElementById('super-user').value || '').trim();
-  const p = document.getElementById('super-pass').value || '';
-  const s = db.settings;
-  if (u.toLowerCase() !== String(s.superUser || DEFAULTS.superUser).toLowerCase() || p !== String(s.superPass || DEFAULTS.superPass)) {
-    return toast('Invalid founder credentials');
-  }
-  state.admin = { type: 'super', username: s.superUser };
-  adminTab = 'dash';
-  saveAdminSession(state.admin);
-  closeModal();
-  openAdminPanel();
-}
-
-
-function openAdminLogin() {
-  openModal(`
-    <h3>Admin Access</h3>
-    <p class="modal-sub">Regular admin login</p>
-    <input type="text" id="adm-user" placeholder="Admin username">
-    <input type="password" id="adm-pass" placeholder="Password">
-    <div class="modal-actions">
-      <button class="btn btn-ghost" onclick="closeModal()">Cancel</button>
-      <button class="btn btn-primary" onclick="adminLogin()">Unlock</button>
-    </div>
-  `);
-  setTimeout(() => document.getElementById('adm-user')?.focus(), 80);
-}
-
-function adminLogin() {
-  const u = (document.getElementById('adm-user').value || '').trim().toLowerCase();
-  const p = document.getElementById('adm-pass').value || '';
-  const s = db.settings;
-
-  if (u === String(s.superUser).toLowerCase() && p === s.superPass) {
-    state.admin = { type: 'super', username: s.superUser };
-    adminTab = 'dash';
-    closeModal();
-    return openAdminPanel();
-  }
-  const target = db.users[u];
-  if (target && target.role === 'admin' && target.password === p) {
-    state.admin = { type: 'admin', username: u };
-    adminTab = 'dash';
-    closeModal();
-    return openAdminPanel();
-  }
-  if (p === s.adminPass) {
-    const firstAdmin = Object.keys(db.users).find(x => db.users[x].role === 'admin');
-    if (firstAdmin) {
-      state.admin = { type: 'admin', username: firstAdmin };
-      adminTab = 'dash';
-      closeModal();
-      return openAdminPanel();
-    }
-  }
-  toast('Not an admin account');
-}
-function showSection(id) {
-  state.activeSection = id;
-  document.querySelectorAll('.section').forEach(s => s.classList.add('hidden'));
-  const el = document.getElementById(id);
-  if (el) el.classList.remove('hidden');
-  document.querySelectorAll('.nav-item').forEach(b => {
-    b.classList.toggle('active', b.dataset.section === id);
-  });
-  trackTraffic('view');
-  if (id === 'feed') renderFeed();
-  if (id === 'inbox') renderConversations();
-  if (id === 'friends') renderFriends();
-  if (id === 'profile') renderProfile();
-  if (id === 'post') updateVideoHint();
-  window.scrollTo(0, 0);
 }
 
 function compressImage(file, maxBytes) {
@@ -696,29 +555,20 @@ function compressImage(file, maxBytes) {
   });
 }
 
-function onPostImages(e) {
-  const files = Array.from(e.target.files || []);
-  const maxN = db.settings.maxImages || 2;
-  if (pendingImages.length + files.length > maxN) toast(`Max ${maxN} photos`);
-  files.slice(0, Math.max(0, maxN - pendingImages.length)).forEach(f => {
-    compressImage(f, (db.settings.maxImageMB || 1) * 1024 * 1024)
-      .then(url => { pendingImages.push(url); renderImgPreview(); })
-      .catch(() => toast('Could not process image'));
-  });
-  e.target.value = '';
-}
-
-function renderImgPreview() {
-  const el = document.getElementById('img-preview');
-  if (!el) return;
-  el.innerHTML = pendingImages.map((u, i) =>
-    `<div><img src="${u}"><button onclick="pendingImages.splice(${i},1);renderImgPreview()">✕</button></div>`
-  ).join('');
-}
 function dataUrlSize(dataUrl) {
   const i = String(dataUrl || '').indexOf(',');
   if (i < 0) return 0;
   return Math.floor((dataUrl.length - i - 1) * 0.75);
+}
+
+function dataUrlToBlob(dataUrl) {
+  const parts = String(dataUrl || '').split(',');
+  const m = (parts[0] || '').match(/:(.*?);/);
+  const mime = m ? m[1] : 'application/octet-stream';
+  const bin = atob(parts[1] || '');
+  const arr = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+  return new Blob([arr], { type: mime });
 }
 
 function blobToDataUrl(blob) {
@@ -730,19 +580,77 @@ function blobToDataUrl(blob) {
   });
 }
 
+async function uploadMediaDataUrl(dataUrl, kind) {
+  const blob = dataUrlToBlob(dataUrl);
+  const ext = blob.type.includes('webm') ? 'webm' :
+              blob.type.includes('mp4') ? 'mp4' :
+              blob.type.includes('png') ? 'png' :
+              blob.type.includes('webp') ? 'webp' : 'jpg';
+  const filename = kind + '-' + Date.now() + '.' + ext;
+
+  async function tryUpload() {
+    const fd = new FormData();
+    fd.append('file', blob, filename);
+    fd.append('kind', kind);
+    const r = await fetch('/api/upload', {
+      method: 'POST',
+      body: fd,
+      headers: { 'Accept': 'application/json' }
+    });
+    const ct = r.headers.get('content-type') || '';
+    let data = null;
+    if (ct.includes('application/json')) data = await r.json().catch(() => null);
+    return { r, data };
+  }
+
+  try {
+    let { r, data } = await tryUpload();
+    if (r.status === 429) {
+      await new Promise(res => setTimeout(res, 1500));
+      ({ r, data } = await tryUpload());
+    }
+    if (r.ok && data && data.ok && data.url) return data.url;
+  } catch (e) {}
+
+  // Fallback for small files when Telegram env vars are not set yet
+  const size = dataUrlSize(dataUrl);
+  if (kind === 'photo' && size <= 220 * 1024) return dataUrl;
+  if (kind === 'video' && size <= 320 * 1024) return dataUrl;
+
+  throw new Error('Media upload unavailable. Add TELEGRAM_BOT_TOKEN & TELEGRAM_CHAT_ID in Cloudflare and redeploy, or use a smaller file.');
+}
+function onPostImages(e) {
+  const files = Array.from(e.target.files || []);
+  e.target.value = '';
+  const maxN = db.settings.maxImages || 2;
+  if (pendingImages.length + files.length > maxN) toast(`Max ${maxN} photos`);
+  const take = files.slice(0, Math.max(0, maxN - pendingImages.length));
+  if (!take.length) return;
+
+  toast('Uploading photo(s)…');
+  take.forEach(f => {
+    compressImage(f, (db.settings.maxImageMB || 1) * 1024 * 1024)
+      .then(dataUrl => uploadMediaDataUrl(dataUrl, 'photo'))
+      .then(url => { pendingImages.push(url); renderImgPreview(); })
+      .catch(err => toast('⚠️ ' + (err.message || 'Photo upload failed')));
+  });
+}
+
+function renderImgPreview() {
+  const el = document.getElementById('img-preview');
+  if (!el) return;
+  el.innerHTML = pendingImages.map((u, i) =>
+    `<div><img src="${u}"><button type="button" onclick="pendingImages.splice(${i},1);renderImgPreview()">✕</button></div>`
+  ).join('');
+}
+
 function getVideoDuration(file) {
   return new Promise((resolve) => {
     const v = document.createElement('video');
     v.preload = 'metadata';
     const url = URL.createObjectURL(file);
-    v.onloadedmetadata = () => {
-      URL.revokeObjectURL(url);
-      resolve(isFinite(v.duration) ? v.duration : 0);
-    };
-    v.onerror = () => {
-      URL.revokeObjectURL(url);
-      resolve(0);
-    };
+    v.onloadedmetadata = () => { URL.revokeObjectURL(url); resolve(isFinite(v.duration) ? v.duration : 0); };
+    v.onerror = () => { URL.revokeObjectURL(url); resolve(0); };
     v.src = url;
   });
 }
@@ -752,14 +660,12 @@ async function compressVideo(file, maxBytes, maxSec) {
   if (duration > maxSec + 0.6) {
     throw new Error(`Video too long (${Math.ceil(duration)}s). Max ${maxSec}s`);
   }
-
   if (file.size <= maxBytes && duration <= maxSec + 0.3) {
     const dataUrl = await blobToDataUrl(file);
     if (dataUrlSize(dataUrl) <= maxBytes) return dataUrl;
   }
-
   if (typeof MediaRecorder === 'undefined') {
-    throw new Error('Your browser cannot compress video. Pick a smaller file.');
+    throw new Error('Browser cannot compress video. Pick a smaller file.');
   }
 
   const video = document.createElement('video');
@@ -776,30 +682,24 @@ async function compressVideo(file, maxBytes, maxSec) {
 
   const baseW = video.videoWidth || 480;
   const baseH = video.videoHeight || 320;
-
-  const scales = [0.75, 0.55, 0.4, 0.3, 0.22];
-  const maxAttempts = scales.length;
+  const scales = [0.8, 0.6, 0.45, 0.32, 0.22];
   const secs = Math.max(1, Math.min(maxSec, duration || maxSec));
-  const baseBitrate = Math.max(50000, Math.floor((maxBytes * 8 * 0.72) / secs));
-
+  const baseBitrate = Math.max(60000, Math.floor((maxBytes * 8 * 0.72) / secs));
   let bestDataUrl = '';
 
-  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+  for (let attempt = 0; attempt < scales.length; attempt++) {
     const scale = scales[attempt];
-    const targetBitrate = Math.max(40000, Math.floor(baseBitrate * Math.pow(0.72, attempt)));
-
+    const targetBitrate = Math.max(45000, Math.floor(baseBitrate * Math.pow(0.72, attempt)));
     const canvas = document.createElement('canvas');
     const w = Math.max(160, Math.round(baseW * scale));
     const h = Math.max(120, Math.round(baseH * scale));
-    canvas.width = w;
-    canvas.height = h;
+    canvas.width = w; canvas.height = h;
     const ctx = canvas.getContext('2d');
 
     const stream = canvas.captureStream(24);
     try {
       if (video.captureStream) {
-        const vStream = video.captureStream();
-        vStream.getAudioTracks().forEach(t => stream.addTrack(t));
+        video.captureStream().getAudioTracks().forEach(t => stream.addTrack(t));
       }
     } catch (e) {}
 
@@ -808,16 +708,11 @@ async function compressVideo(file, maxBytes, maxSec) {
       : (MediaRecorder.isTypeSupported('video/webm')
         ? 'video/webm'
         : (MediaRecorder.isTypeSupported('video/mp4') ? 'video/mp4' : ''));
-
-    if (!mime) throw new Error('Video recording not supported on this browser');
+    if (!mime) throw new Error('Video recording not supported');
 
     const chunks = [];
-    const recorder = new MediaRecorder(stream, {
-      mimeType: mime,
-      videoBitsPerSecond: targetBitrate
-    });
+    const recorder = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: targetBitrate });
     recorder.ondataavailable = e => { if (e.data && e.data.size) chunks.push(e.data); };
-
     const stopped = new Promise(res => { recorder.onstop = res; });
 
     video.currentTime = 0;
@@ -827,10 +722,7 @@ async function compressVideo(file, maxBytes, maxSec) {
     await new Promise(resolve => {
       const maxPlayMs = Math.min(maxSec, duration || maxSec) * 1000 + 300;
       const timer = setTimeout(finish, maxPlayMs);
-      function finish() {
-        clearTimeout(timer);
-        resolve();
-      }
+      function finish() { clearTimeout(timer); resolve(); }
       video.onended = finish;
       function draw() {
         if (video.ended || video.currentTime >= maxSec) { finish(); return; }
@@ -847,7 +739,6 @@ async function compressVideo(file, maxBytes, maxSec) {
     const blob = new Blob(chunks, { type: mime.split(';')[0] });
     const dataUrl = await blobToDataUrl(blob);
     bestDataUrl = dataUrl;
-
     if (dataUrlSize(dataUrl) <= maxBytes) break;
   }
 
@@ -857,26 +748,28 @@ async function compressVideo(file, maxBytes, maxSec) {
   }
   return bestDataUrl;
 }
+
 async function onPostVideos(e) {
   const files = Array.from(e.target.files || []);
   e.target.value = '';
   if (!files.length) return;
 
   const maxV = db.settings.maxVideos || 1;
-  const maxMB = db.settings.maxVideoMB || 0.6;
-  const maxSec = db.settings.maxVideoSec || 12;
-
+  const maxMB = db.settings.maxVideoMB || 3;
+  const maxSec = db.settings.maxVideoSec || 30;
   if (pendingVideos.length >= maxV) return toast(`Max ${maxV} video per post`);
 
   const file = files[0];
   toast('Compressing short video… please wait');
   try {
     const dataUrl = await compressVideo(file, maxMB * 1024 * 1024, maxSec);
-    pendingVideos.push(dataUrl);
+    toast('Uploading video… please wait');
+    const url = await uploadMediaDataUrl(dataUrl, 'video');
+    pendingVideos.push(url);
     renderVideoPreview();
     toast('Video ready 🎬');
   } catch (err) {
-    toast(err.message || 'Could not process video');
+    toast('⚠️ ' + (err.message || 'Could not process video'));
   }
 }
 
@@ -895,9 +788,9 @@ function updateVideoHint() {
   const hint = document.getElementById('video-limit-hint');
   if (!hint) return;
   const maxV = db.settings.maxVideos || 1;
-  const maxMB = db.settings.maxVideoMB || 0.6;
-  const maxSec = db.settings.maxVideoSec || 12;
-  hint.textContent = `🎬 Add short video — max ${maxV}, ≤ ${maxSec}s, auto-compressed ≤ ${maxMB} MB`;
+  const maxMB = db.settings.maxVideoMB || 3;
+  const maxSec = db.settings.maxVideoSec || 30;
+  hint.textContent = `🎬 Add short video — max ${maxV}, ≤ ${maxSec}s, ≤ ${maxMB} MB`;
 }
 
 function createPost() {
@@ -907,8 +800,8 @@ function createPost() {
   const anonEl = document.getElementById('post-anon');
   const text = textEl ? textEl.value.trim() : '';
   const anon = anonEl ? anonEl.checked : false;
-  const imgs = Array.isArray(pendingImages) ? pendingImages.slice() : [];
-  const vids = Array.isArray(pendingVideos) ? pendingVideos.slice() : [];
+  const imgs = pendingImages.slice();
+  const vids = pendingVideos.slice();
 
   if (!text && !imgs.length && !vids.length) {
     return toast('Write something or add a photo/video');
@@ -917,21 +810,12 @@ function createPost() {
   if (btn) { btn.disabled = true; btn.textContent = 'Posting...'; }
 
   const newPost = {
-    id: uid(),
-    author: state.user,
-    anonymous: anon,
-    text,
-    images: imgs,
-    videos: vids,
-    createdAt: now(),
-    likes: [],
-    comments: [],
-    hidden: false
+    id: uid(), author: state.user, anonymous: anon, text,
+    images: imgs, videos: vids, createdAt: now(),
+    likes: [], comments: [], hidden: false
   };
-
   if (!Array.isArray(db.posts)) db.posts = [];
   db.posts.unshift(newPost);
-  trackTraffic('interaction');
 
   if (textEl) textEl.value = '';
   if (anonEl) anonEl.checked = false;
@@ -940,34 +824,19 @@ function createPost() {
   renderImgPreview();
   renderVideoPreview();
 
-  // Switch to feed immediately so the post shows right away
+  trackTraffic('interaction');
   showSection('feed');
   toast(anon ? 'Posted anonymously 🌸' : 'Posted 🌸');
-
   apiSave(['posts', 'settings'], true);
 
   setTimeout(() => {
     if (btn) { btn.disabled = false; btn.textContent = 'Post to timeline'; }
-  }, 700);
-}
-
-function onProfileUpload(e) {
-  const f = e.target.files[0];
-  if (!f) return;
-  compressImage(f, 1024 * 1024).then(url => {
-    db.users[state.user].avatar = url;
-    apiSave(['users'], true);
-    renderProfile();
-    renderHeaderAvatar();
-    toast('Profile picture updated 🌸');
-  }).catch(() => toast('Image error'));
-  e.target.value = '';
+  }, 600);
 }
 function isAdminNow() {
   if (state.admin) return true;
   return !!(state.user && db.users[state.user]?.role === 'admin');
 }
-
 function canRevealNow() {
   if (state.admin) {
     if (state.admin.type === 'super') return true;
@@ -976,19 +845,25 @@ function canRevealNow() {
   return !!(state.user && db.users[state.user]?.role === 'admin' && db.users[state.user]?.duties?.identity_reveal);
 }
 
-let lastFeedSnap = '';
-
 function renderFeed() {
   const c = document.getElementById('posts-container');
   if (!c) return;
   try {
     const list = (Array.isArray(db.posts) ? db.posts : []).filter(p => p && !p.hidden);
     lastFeedSnap = JSON.stringify(list);
+
+    const composer = state.user ? `
+      <div class="fb-composer" onclick="showSection('post')">
+        ${avatarHTML(state.user, 'small')}
+        <div class="fb-composer-prompt">What's on your mind, ${esc((db.users[state.user]?.displayName || state.user).split(' ')[0])}?</div>
+      </div>
+    ` : '';
+
     if (!list.length) {
-      c.innerHTML = '<div class="empty">No posts yet.<br>Be the first sister to share 💗</div>';
+      c.innerHTML = composer + '<div class="empty">No posts yet.<br>Be the first sister to share 💗</div>';
       return;
     }
-    c.innerHTML = list.map(renderPost).join('');
+    c.innerHTML = composer + list.map(renderPost).join('');
   } catch (err) {
     c.innerHTML = `<div class="empty">⚠️ Feed error: ${esc(err.message)}</div>`;
   }
@@ -998,27 +873,22 @@ function refreshPost(id) {
   const p = db.posts.find(x => x.id === id);
   if (!p) return;
   document.querySelectorAll(`[data-post="${id}"]`).forEach(el => {
-    // Preserve playing video state if the post has a video
     const oldVideos = Array.from(el.querySelectorAll('video')).map(v => ({
-      src: v.currentSrc || v.src,
-      time: v.currentTime || 0,
-      paused: v.paused,
-      muted: v.muted
+      time: v.currentTime || 0, paused: v.paused, muted: v.muted
     }));
     el.outerHTML = renderPost(p);
     const newEl = document.querySelector(`[data-post="${id}"]`);
     if (newEl && oldVideos.length) {
-      const newVideos = Array.from(newEl.querySelectorAll('video'));
-      newVideos.forEach((nv, idx) => {
+      Array.from(newEl.querySelectorAll('video')).forEach((nv, idx) => {
         const old = oldVideos[idx];
         if (!old) return;
         nv.muted = old.muted;
-        const setTime = () => {
+        const apply = () => {
           try { nv.currentTime = old.time; } catch (e) {}
           if (!old.paused) nv.play().catch(() => {});
         };
-        if (nv.readyState >= 1) setTime();
-        else nv.addEventListener('loadedmetadata', setTime, { once: true });
+        if (nv.readyState >= 1) apply();
+        else nv.addEventListener('loadedmetadata', apply, { once: true });
       });
     }
   });
@@ -1064,12 +934,13 @@ function renderPost(p) {
         <div class="post-actions">
           <button class="act ${liked ? 'on' : ''}" onclick="toggleLike('${p.id}')">${liked ? '❤️' : '🤍'} ${likes.length}</button>
           <button class="act" onclick="state.openComments['${p.id}']=!state.openComments['${p.id}'];refreshPost('${p.id}')">💬 ${comments.length}</button>
+          <button class="act post-share-btn" onclick="sharePost('${p.id}')">📤 Share</button>
         </div>
         ${open ? renderComments(p) : ''}
       </article>
     `;
   } catch (err) {
-    return `<div class="post-card"><div class="empty">⚠️ Could not render post: ${esc(err.message)}</div></div>`;
+    return `<div class="post-card"><div class="empty">⚠️ Could not render post</div></div>`;
   }
 }
 
@@ -1117,7 +988,6 @@ function renderComments(p) {
 function addComment(postId, el) {
   const user = actorId();
   if (!user) return toast('Login first');
-
   const card = el && el.closest ? el.closest('.post-card') : document.querySelector(`[data-post="${postId}"]`);
   const input = card ? card.querySelector('.cmt-input') : document.getElementById('cmt-' + postId);
   const text = input ? input.value.trim() : '';
@@ -1234,6 +1104,7 @@ function openNotif(id) {
     showSection('feed');
   }
 }
+
 function loadAnnouncement() {
   const b = document.getElementById('announcement-banner');
   if (!b) return;
@@ -1420,6 +1291,7 @@ function sendMessage() {
   renderMessages();
   refreshBadges();
 }
+
 function sendFriendRequest(targetUsername, keepModal) {
   const from = actorId();
   const target = String(targetUsername || '').trim().toLowerCase();
@@ -1437,15 +1309,10 @@ function sendFriendRequest(targetUsername, keepModal) {
     if (keepModal) openUserProfile(target);
     return toast('Already friends');
   }
-  if (them.friendRequests.includes(from)) {
-    return acceptFriendRequest(target, keepModal);
-  }
+  if (them.friendRequests.includes(from)) return acceptFriendRequest(target, keepModal);
+
   them.friendRequests.push(from);
-  addNotif(target, {
-    type: 'friend_request',
-    text: `👭 ${displayNameOf(from)} sent you a friend request`,
-    from
-  });
+  addNotif(target, { type: 'friend_request', text: `👭 ${displayNameOf(from)} sent you a friend request`, from });
   trackTraffic('interaction');
   apiSave(['users', 'notifs', 'settings'], true);
   toast('Friend request sent to @' + target);
@@ -1468,11 +1335,7 @@ function acceptFriendRequest(fromUser, keepModal) {
   me.friendRequests = (me.friendRequests || []).filter(u => u !== fromUser);
   them.friendRequests = (them.friendRequests || []).filter(u => u !== meId);
 
-  addNotif(fromUser, {
-    type: 'friend_accept',
-    text: `✅ ${displayNameOf(meId)} accepted your friend request`,
-    from: meId
-  });
+  addNotif(fromUser, { type: 'friend_accept', text: `✅ ${displayNameOf(meId)} accepted your friend request`, from: meId });
   trackTraffic('interaction');
   apiSave(['users', 'notifs', 'settings'], true);
   toast('You are now friends with @' + fromUser + ' 🌸');
@@ -1577,11 +1440,63 @@ function renderFriends() {
     ${listHTML}
   `;
 }
+async function shareApp() {
+  const url = window.location.origin || 'https://ladiescorner.pages.dev';
+  const text = '🌸 Join me on Ladies Corner — Safe haven for ladies!';
+  if (navigator.share) {
+    try { await navigator.share({ title: 'Ladies Corner', text, url }); return; } catch (e) {}
+  }
+  showShareModal(url);
+}
+
+function showShareModal(link) {
+  const url = link || window.location.origin || 'https://ladiescorner.pages.dev';
+  const text = '🌸 Join me on Ladies Corner — Safe haven for ladies! ' + url;
+  const waUrl = 'https://wa.me/?text=' + encodeURIComponent(text);
+  openModal(`
+    <h3>📤 Share Ladies Corner</h3>
+    <p class="modal-sub">Invite your sisters to join the safe space:</p>
+    <input type="text" id="share-link-input" value="${esc(url)}" readonly onclick="this.select()">
+    <div class="modal-actions" style="margin-top:10px;flex-wrap:wrap">
+      <a class="share-btn-link" href="${waUrl}" target="_blank" rel="noopener" style="display:inline-flex;align-items:center;justify-content:center;padding:12px 18px;border-radius:14px;font-weight:600;text-decoration:none;color:#fff;background:linear-gradient(135deg,#22c55e,#16a34a);flex:1">💬 WhatsApp</a>
+      <button class="btn btn-primary" onclick="copyShareLink('${esc(url)}')">📋 Copy Link</button>
+    </div>
+    <div class="modal-actions" style="margin-top:8px">
+      <button class="btn btn-ghost" onclick="closeModal()">Close</button>
+    </div>
+  `);
+}
+
+function copyShareLink(url) {
+  const link = url || window.location.origin || 'https://ladiescorner.pages.dev';
+  const text = `🌸 Join me on Ladies Corner — Safe haven for ladies!\n${link}`;
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(() => { toast('Invite link copied 🌸'); closeModal(); })
+      .catch(() => { toast('Copy failed — select link manually'); });
+  } else {
+    const inp = document.getElementById('share-link-input');
+    if (inp) { inp.select(); document.execCommand('copy'); }
+    toast('Link copied 🌸');
+    closeModal();
+  }
+}
+
+function sharePost(postId) {
+  const p = db.posts.find(x => x.id === postId);
+  if (!p) return;
+  const url = window.location.origin || 'https://ladiescorner.pages.dev';
+  const author = p.anonymous ? 'Anonymous Sister' : displayNameOf(p.author);
+  const text = `${author} on Ladies Corner:\n${p.text || '(media post)'}\n${url}`;
+  if (navigator.share) {
+    navigator.share({ title: 'Ladies Corner', text, url }).catch(() => showShareModal(url));
+  } else {
+    showShareModal(url);
+  }
+}
 
 function openUserProfile(username) {
   if (!username) return;
   const viewer = actorId();
-
   if (username === 'admin') {
     openModal(`
       <div class="prof-modal">
@@ -1605,38 +1520,34 @@ function openUserProfile(username) {
   const isFriend = !!(viewerUser?.friends?.includes(username));
   const sentByThem = !!(viewerUser?.friendRequests || []).includes(username);
   const sentByMe = !!(u.friendRequests || []).includes(viewer);
+  const fCount = (u.friends || []).length;
 
   let actions = '';
   if (isMe) {
-actions = `
-  <button class="btn btn-primary btn-sm" onclick="closeModal();showSection('profile')">👤 My Profile</button>
-  <button class="btn btn-ghost btn-sm" onclick="closeModal();openEditProfile()">✏️ Edit Profile</button>
-  <button class="btn btn-ghost btn-sm" onclick="closeModal();showMyFriendsModal()">👭 My Friends</button>
-  <button class="btn btn-ghost btn-sm" onclick="closeModal();shareApp()">📤 Share App</button>
-`;
+    actions = `
+      <button class="btn btn-primary btn-sm" onclick="closeModal();showSection('profile')">👤 My Profile</button>
+      <button class="btn btn-ghost btn-sm" onclick="closeModal();openEditProfile()">✏️ Edit Profile</button>
+      <button class="btn btn-ghost btn-sm" onclick="closeModal();showMyFriendsModal()">👭 My Friends</button>
+      <button class="btn btn-ghost btn-sm" onclick="closeModal();shareApp()">📤 Share App</button>
+    `;
   } else {
     let friendBtn = '';
-    if (state.admin || viewer === 'admin') {
-      friendBtn = '';
-    } else if (isFriend) {
-      friendBtn = `<button class="btn btn-ghost btn-sm" disabled>✓ FRIENDS</button>`;
-    } else if (sentByThem) {
+    if (state.admin || viewer === 'admin') friendBtn = '';
+    else if (isFriend) friendBtn = `<button class="btn btn-ghost btn-sm" disabled>✓ FRIENDS</button>`;
+    else if (sentByThem) {
       friendBtn = `
         <button class="btn btn-sm btn-accept" onclick="acceptFriendRequest('${username}', true)">✅ ACCEPT REQUEST</button>
         <button class="btn btn-sm btn-reject" onclick="rejectFriendRequest('${username}', true)">❌ Reject</button>
       `;
-    } else if (sentByMe) {
-      friendBtn = `<button class="btn btn-ghost btn-sm btn-sent" disabled>⏳ REQUEST SENT</button>`;
-    } else {
-      friendBtn = `<button class="btn btn-primary btn-sm" onclick="sendFriendRequest('${username}', true)">➕ ADD FRIEND</button>`;
-    }
-    const fCount = (u.friends || []).length;
-actions = `
-  ${friendBtn}
-  <button class="btn btn-ghost btn-sm" onclick="messageFromProfile('${username}')">💬 Message</button>
-  <button class="btn btn-ghost btn-sm" onclick="showUserFriendsModal('${username}')">👭 Friends (${fCount})</button>
-  <button class="btn btn-ghost btn-sm" onclick="closeModal()">Close</button>
-`;
+    } else if (sentByMe) friendBtn = `<button class="btn btn-ghost btn-sm btn-sent" disabled>⏳ REQUEST SENT</button>`;
+    else friendBtn = `<button class="btn btn-primary btn-sm" onclick="sendFriendRequest('${username}', true)">➕ ADD FRIEND</button>`;
+
+    actions = `
+      ${friendBtn}
+      <button class="btn btn-ghost btn-sm" onclick="messageFromProfile('${username}')">💬 Message</button>
+      <button class="btn btn-ghost btn-sm" onclick="showUserFriendsModal('${username}')">👭 Friends (${fCount})</button>
+      <button class="btn btn-ghost btn-sm" onclick="closeModal()">Close</button>
+    `;
   }
 
   openModal(`
@@ -1659,11 +1570,70 @@ function messageFromProfile(username) {
   if (state.admin) messageUser(username);
   else { showSection('inbox'); openChat(username); }
 }
-
 function messageAdminFromProfile() {
   closeModal();
   if (state.admin) { adminTab = 'mod'; renderAdminPanel(); }
   else { showSection('inbox'); openChat('admin'); }
+}
+
+function showMyFriendsModal() {
+  if (!state.user || !db.users[state.user]) return toast('Login first');
+  const me = db.users[state.user];
+  const friends = me.friends || [];
+  const on = onlineUsers();
+  const rows = friends.map(f => {
+    const fu = db.users[f];
+    if (!fu) return '';
+    return `
+      <div class="conv-item" style="margin-bottom:8px">
+        <div onclick="closeModal();openUserProfile('${f}')" style="display:flex;gap:10px;align-items:center;flex:1;cursor:pointer">
+          ${avatarHTML(f)}
+          <div class="conv-meta">
+            <div class="conv-name">${esc(displayNameOf(f))} ${on.includes(f) ? '🟢' : ''}</div>
+            <div class="conv-sub">@${esc(f)} • 📍 ${esc(fu.location || 'Unknown')}</div>
+          </div>
+        </div>
+        <button class="btn btn-primary btn-xs" onclick="closeModal();showSection('inbox');openChat('${f}')">Chat</button>
+      </div>
+    `;
+  }).join('');
+  openModal(`
+    <h3>👭 My Friends (${friends.length})</h3>
+    <p class="modal-sub">Tap a friend to view profile or chat</p>
+    <div style="max-height:55vh;overflow-y:auto">${rows || '<div class="empty">No friends yet. Go to Friends tab to add sisters 💗</div>'}</div>
+    <div class="modal-actions" style="margin-top:12px">
+      <button class="btn btn-primary" onclick="closeModal();showSection('friends')">Manage Friends</button>
+      <button class="btn btn-ghost" onclick="closeModal()">Close</button>
+    </div>
+  `);
+}
+
+function showUserFriendsModal(username) {
+  const u = db.users[username];
+  if (!u) return toast('User not found');
+  const friends = u.friends || [];
+  const on = onlineUsers();
+  const rows = friends.map(f => {
+    const fu = db.users[f];
+    if (!fu) return '';
+    return `
+      <div class="conv-item" onclick="openUserProfile('${f}')">
+        ${avatarHTML(f)}
+        <div class="conv-meta">
+          <div class="conv-name">${esc(displayNameOf(f))} ${on.includes(f) ? '🟢' : ''}</div>
+          <div class="conv-sub">@${esc(f)} • 📍 ${esc(fu.location || 'Unknown')}</div>
+        </div>
+      </div>
+    `;
+  }).join('');
+  openModal(`
+    <h3>👭 ${esc(displayNameOf(username))}'s Friends (${friends.length})</h3>
+    <div style="max-height:55vh;overflow-y:auto;margin-top:10px">${rows || '<div class="empty">No friends yet</div>'}</div>
+    <div class="modal-actions" style="margin-top:12px">
+      <button class="btn btn-ghost" onclick="openUserProfile('${username}')">Back to Profile</button>
+      <button class="btn btn-ghost" onclick="closeModal()">Close</button>
+    </div>
+  `);
 }
 
 function renderProfile() {
@@ -1681,10 +1651,7 @@ function renderProfile() {
   document.getElementById('stat-friends').textContent = friendsCount;
 
   const statFriends = document.getElementById('stat-friends');
-  if (statFriends) {
-    statFriends.style.cursor = 'pointer';
-    statFriends.onclick = showMyFriendsModal;
-  }
+  if (statFriends) { statFriends.style.cursor = 'pointer'; statFriends.onclick = showMyFriendsModal; }
 
   let extra = document.getElementById('profile-extra-actions');
   if (!extra) {
@@ -1698,12 +1665,42 @@ function renderProfile() {
     <button class="btn btn-ghost btn-sm" onclick="showMyFriendsModal()">👭 My Friends (${friendsCount})</button>
     <button class="btn btn-ghost btn-sm" onclick="shareApp()">📤 Share App</button>
   `;
+
+  let pWrap = document.getElementById('profile-posts');
+  if (!pWrap) {
+    pWrap = document.createElement('div');
+    pWrap.id = 'profile-posts';
+    pWrap.className = 'profile-posts';
+    const sec = document.getElementById('profile');
+    if (sec) sec.appendChild(pWrap);
+  }
+  pWrap.innerHTML = posts.length
+    ? `<div style="font-size:.85rem;font-weight:600;color:var(--plum);margin-bottom:4px">📝 My Posts (${posts.length})</div>` + posts.map(renderPost).join('')
+    : '';
 }
+
+function onProfileUpload(e) {
+  const f = e.target.files[0];
+  e.target.value = '';
+  if (!f) return;
+  toast('Uploading profile photo…');
+  compressImage(f, 1024 * 1024)
+    .then(dataUrl => uploadMediaDataUrl(dataUrl, 'photo'))
+    .then(url => {
+      db.users[state.user].avatar = url;
+      cacheUsers();
+      apiSave(['users'], true);
+      renderProfile();
+      renderHeaderAvatar();
+      toast('Profile picture updated 🌸');
+    })
+    .catch(err => toast('⚠️ ' + (err.message || 'Image error')));
+}
+
 function openEditProfile() {
   if (!state.user) return toast('Login to edit profile');
   const me = db.users[state.user];
   if (!me) return;
-
   openModal(`
     <h3>✏️ Edit Profile</h3>
     <p class="modal-sub">Update your details</p>
@@ -1731,144 +1728,113 @@ function saveProfileEdits() {
   if (!loc) return toast('Location is required');
   if (pass && !isStrongPassword(pass)) return toast('Password needs 8+ chars, uppercase, lowercase, number & symbol');
 
-  me.displayName = name;
-  me.realName = name;
-  me.location = loc;
-  me.bio = bio;
+  me.displayName = name; me.realName = name;
+  me.location = loc; me.bio = bio;
   if (pass) me.password = pass;
 
+  cacheUsers();
   apiSave(['users'], true);
   closeModal();
   renderProfile();
   renderHeaderAvatar();
   toast('Profile updated 🌸');
 }
-async function shareApp() {
-  const url = window.location.origin || 'https://ladiescorner.pages.dev';
-  const shareText = `🌸 Join me on Ladies Corner — Safe haven for ladies!\n${url}`;
-  if (navigator.share) {
-    try {
-      await navigator.share({ title: 'Ladies Corner', text: 'Safe haven for ladies 🌸', url });
-      return;
-    } catch (e) {}
-  }
-  copyShareLink(url);
-}
 
-function copyShareLink(url) {
-  const link = url || window.location.origin || 'https://ladiescorner.pages.dev';
-  const text = `🌸 Join me on Ladies Corner — Safe haven for ladies!\n${link}`;
-  if (navigator.clipboard && navigator.clipboard.writeText) {
-    navigator.clipboard.writeText(text).then(() => {
-      toast('Invite link copied! Share with your sisters 🌸');
-      closeModal();
-    }).catch(() => showShareModal(link));
-  } else {
-    showShareModal(link);
-  }
+function onLogoTap(e) {
+  if (e) e.preventDefault();
+  state.logoTaps++;
+  clearTimeout(state.logoTimer);
+  state.logoTimer = setTimeout(() => { state.logoTaps = 0; }, 1200);
+  if (state.logoTaps >= 6) { state.logoTaps = 0; openSuperLogin(); }
 }
-
-function showShareModal(link) {
-  const url = link || window.location.origin || 'https://ladiescorner.pages.dev';
+function openSuperLogin() {
   openModal(`
-    <h3>📤 Share Ladies Corner</h3>
-    <p class="modal-sub">Copy this link and invite your friends:</p>
-    <input type="text" value="${esc(url)}" readonly onclick="this.select()">
-    <p class="pass-hint">Message: "Join me on Ladies Corner — Safe haven for ladies! ${esc(url)}"</p>
+    <h3>Founder Access</h3>
+    <p class="modal-sub">Super Admin login</p>
+    <input type="text" id="super-user" placeholder="Super admin email" value="${esc(db.settings.superUser)}">
+    <input type="password" id="super-pass" placeholder="Password">
     <div class="modal-actions">
-      <button class="btn btn-primary" onclick="copyShareLink('${esc(url)}')">Copy Link</button>
-      <button class="btn btn-ghost" onclick="closeModal()">Close</button>
+      <button class="btn btn-ghost" onclick="closeModal()">Cancel</button>
+      <button class="btn btn-primary" onclick="superLogin()">Unlock</button>
     </div>
   `);
+  setTimeout(() => document.getElementById('super-pass')?.focus(), 80);
 }
-
-function showMyFriendsModal() {
-  if (!state.user || !db.users[state.user]) return toast('Login first');
-  const me = db.users[state.user];
-  const friends = me.friends || [];
-  const on = onlineUsers();
-
-  const rows = friends.map(f => {
-    const fu = db.users[f];
-    if (!fu) return '';
-    return `
-      <div class="conv-item" style="margin-bottom:8px">
-        <div onclick="closeModal();openUserProfile('${f}')" style="display:flex;gap:10px;align-items:center;flex:1;cursor:pointer">
-          ${avatarHTML(f)}
-          <div class="conv-meta">
-            <div class="conv-name">${esc(displayNameOf(f))} ${on.includes(f) ? '🟢' : ''}</div>
-            <div class="conv-sub">@${esc(f)} • 📍 ${esc(fu.location || 'Unknown')}</div>
-          </div>
-        </div>
-        <button class="btn btn-primary btn-xs" onclick="closeModal();showSection('inbox');openChat('${f}')">Chat</button>
-      </div>
-    `;
-  }).join('');
-
+function superLogin() {
+  const u = (document.getElementById('super-user').value || '').trim();
+  const p = document.getElementById('super-pass').value || '';
+  const s = db.settings;
+  if (u.toLowerCase() !== String(s.superUser || DEFAULTS.superUser).toLowerCase() || p !== String(s.superPass || DEFAULTS.superPass)) {
+    return toast('Invalid founder credentials');
+  }
+  state.admin = { type: 'super', username: s.superUser };
+  adminTab = 'dash';
+  saveAdminSession(state.admin);
+  closeModal();
+  openAdminPanel();
+}
+function openAdminLogin() {
   openModal(`
-    <h3>👭 My Friends (${friends.length})</h3>
-    <p class="modal-sub">Tap a friend to view profile or chat</p>
-    <div style="max-height:55vh;overflow-y:auto">${rows || '<div class="empty">No friends yet. Go to Friends tab to add sisters 💗</div>'}</div>
-    <div class="modal-actions" style="margin-top:12px">
-      <button class="btn btn-primary" onclick="closeModal();showSection('friends')">Manage Friends</button>
-      <button class="btn btn-ghost" onclick="closeModal()">Close</button>
+    <h3>Admin Access</h3>
+    <p class="modal-sub">Regular admin login</p>
+    <input type="text" id="adm-user" placeholder="Admin username">
+    <input type="password" id="adm-pass" placeholder="Password">
+    <div class="modal-actions">
+      <button class="btn btn-ghost" onclick="closeModal()">Cancel</button>
+      <button class="btn btn-primary" onclick="adminLogin()">Unlock</button>
     </div>
   `);
+  setTimeout(() => document.getElementById('adm-user')?.focus(), 80);
+}
+function adminLogin() {
+  const u = (document.getElementById('adm-user').value || '').trim().toLowerCase();
+  const p = document.getElementById('adm-pass').value || '';
+  const s = db.settings;
+
+  if (u === String(s.superUser).toLowerCase() && p === s.superPass) {
+    state.admin = { type: 'super', username: s.superUser };
+    adminTab = 'dash'; saveAdminSession(state.admin); closeModal(); return openAdminPanel();
+  }
+  const target = db.users[u];
+  if (target && target.role === 'admin' && target.password === p) {
+    state.admin = { type: 'admin', username: u };
+    adminTab = 'dash'; saveAdminSession(state.admin); closeModal(); return openAdminPanel();
+  }
+  if (p === s.adminPass) {
+    const firstAdmin = Object.keys(db.users).find(x => db.users[x].role === 'admin');
+    if (firstAdmin) {
+      state.admin = { type: 'admin', username: firstAdmin };
+      adminTab = 'dash'; saveAdminSession(state.admin); closeModal(); return openAdminPanel();
+    }
+  }
+  toast('Not an admin account');
 }
 
-function showUserFriendsModal(username) {
-  const u = db.users[username];
-  if (!u) return toast('User not found');
-  const friends = u.friends || [];
-  const on = onlineUsers();
-
-  const rows = friends.map(f => {
-    const fu = db.users[f];
-    if (!fu) return '';
-    return `
-      <div class="conv-item" onclick="openUserProfile('${f}')">
-        ${avatarHTML(f)}
-        <div class="conv-meta">
-          <div class="conv-name">${esc(displayNameOf(f))} ${on.includes(f) ? '🟢' : ''}</div>
-          <div class="conv-sub">@${esc(f)} • 📍 ${esc(fu.location || 'Unknown')}</div>
-        </div>
-      </div>
-    `;
-  }).join('');
-
-  openModal(`
-    <h3>👭 ${esc(displayNameOf(username))}'s Friends (${friends.length})</h3>
-    <div style="max-height:55vh;overflow-y:auto;margin-top:10px">
-      ${rows || '<div class="empty">No friends yet</div>'}
-    </div>
-    <div class="modal-actions" style="margin-top:12px">
-      <button class="btn btn-ghost" onclick="openUserProfile('${username}')">Back to Profile</button>
-      <button class="btn btn-ghost" onclick="closeModal()">Close</button>
-    </div>
-  `);
+function showSection(id) {
+  state.activeSection = id;
+  document.querySelectorAll('.section').forEach(s => s.classList.add('hidden'));
+  const el = document.getElementById(id);
+  if (el) el.classList.remove('hidden');
+  document.querySelectorAll('.nav-item').forEach(b => b.classList.toggle('active', b.dataset.section === id));
+  trackTraffic('view');
+  if (id === 'feed') renderFeed();
+  if (id === 'inbox') renderConversations();
+  if (id === 'friends') renderFriends();
+  if (id === 'profile') renderProfile();
+  if (id === 'post') updateVideoHint();
+  window.scrollTo(0, 0);
 }
 
-function removeFriend(friendUsername) {
-  if (!state.user || !db.users[state.user]) return;
-  const me = db.users[state.user];
-  const them = db.users[friendUsername];
-  me.friends = (me.friends || []).filter(f => f !== friendUsername);
-  if (them) them.friends = (them.friends || []).filter(f => f !== state.user);
-  apiSave(['users'], true);
-  toast('Removed @' + friendUsername);
-  showMyFriendsModal();
-  if (state.activeSection === 'friends') renderFriends();
-}
 function openAdminPanel() {
+  if (state.admin) saveAdminSession(state.admin);
   document.getElementById('app').classList.add('hidden');
   document.getElementById('auth-screen').classList.add('hidden');
   document.getElementById('admin-panel').classList.remove('hidden');
   beat();
   renderAdminPanel();
 }
-
 function closeAdminPanel() {
-clearAdminSession();
+  clearAdminSession();
   document.getElementById('admin-panel').classList.add('hidden');
   state.admin = null;
   if (state.user) {
@@ -1888,9 +1854,7 @@ function adminTabs() {
     { id: 'dash', label: '📊 Dashboard' },
     { id: 'live', label: '📱 Live Feed' }
   ];
-  if (isSuper || d.view_stats || d.warn_user || d.ban_user || d.mute_user) {
-    tabs.push({ id: 'people', label: '👥 People' });
-  }
+  if (isSuper || d.view_stats || d.warn_user || d.ban_user || d.mute_user) tabs.push({ id: 'people', label: '👥 People' });
   if (isSuper || d.moderate_posts || d.moderate_comments || d.identity_reveal || d.reply_inbox || d.announcements || d.pause_chat) {
     tabs.push({ id: 'mod', label: `🛡️ Mod & Inbox${unread ? ` (${unread})` : ''}` });
   }
@@ -1903,7 +1867,6 @@ function renderAdminPanel() {
   const tabs = adminTabs();
   if (!tabs.find(x => x.id === adminTab)) adminTab = 'dash';
   const isSuper = state.admin.type === 'super';
-
   document.getElementById('admin-panel').innerHTML = `
     <div class="panel-top">
       <div>
@@ -1939,6 +1902,7 @@ function renderAdminTab() {
     el.innerHTML = `<div class="adm-card"><h3>⚠️ Panel error</h3><div class="adm-text">${esc(err.message)}</div></div>`;
   }
 }
+
 function tabDash() {
   const isSuper = state.admin.type === 'super';
   const d = isSuper ? ALL_DUTIES : (db.users[state.admin.username]?.duties || {});
@@ -1946,7 +1910,7 @@ function tabDash() {
   const unread = adminUnreadCount();
   const on = onlineUsers();
   const traffic = Object.assign({ day: todayKey(), views: 0, interactions: 0 }, db.settings.traffic || {});
-  const tr = traffic.day === todayKey() ? traffic : { views: 0, interactions: 0 };
+    const tr = traffic.day === todayKey() ? traffic : { views: 0, interactions: 0 };
 
   const locCount = {};
   Object.values(db.users).forEach(u => {
@@ -2028,6 +1992,7 @@ function tabDash() {
       </div>` : ''}
   `;
 }
+
 function tabLive() {
   const posts = (Array.isArray(db.posts) ? db.posts : []).filter(p => !p.hidden);
   const unread = adminUnreadCount();
@@ -2065,7 +2030,7 @@ function createAdminPost() {
 
   db.posts.unshift({
     id: uid(), author, anonymous: false, text,
-    images: [], createdAt: now(), likes: [], comments: [], hidden: false
+    images: [], videos: [], createdAt: now(), likes: [], comments: [], hidden: false
   });
   trackTraffic('interaction');
   apiSave(['posts', 'settings'], true);
@@ -2161,6 +2126,7 @@ function toggleDuty(u, duty, on) {
   apiSave(['users'], true);
   toast((on ? 'Enabled' : 'Disabled') + ' • ' + ALL_DUTIES[duty]);
 }
+
 function promoteUser(u) {
   if (state.admin?.type !== 'super') return toast('Super Admin only');
   const user = db.users[u];
@@ -2195,6 +2161,7 @@ function deleteAccount(u) {
   if (state.admin?.type !== 'super') return toast('Super Admin only');
   delete db.users[u];
   Object.values(db.users).forEach(x => x.friends = (x.friends || []).filter(f => f !== u));
+  cacheUsers();
   apiSave(['users'], true);
   renderAdminTab();
   toast('Account deleted');
@@ -2369,6 +2336,14 @@ function tabMod() {
 
   return inboxHTML + modHTML || '<div class="adm-card"><div class="empty">No permissions assigned</div></div>';
 }
+
+function markThreadRead(u) {
+  db.messages.forEach(m => { if (m.from === u && m.to === 'admin') m.read = true; });
+  apiSave(['messages'], true);
+  renderAdminPanel();
+  toast('Marked as read');
+}
+
 function deleteMessage(msgId) {
   if (!state.admin) return toast('Admin only');
   db.messages = db.messages.filter(m => m.id !== msgId);
@@ -2387,13 +2362,6 @@ function deleteThread(username) {
   toast('Thread cleared');
 }
 
-function markThreadRead(u) {
-  db.messages.forEach(m => { if (m.from === u && m.to === 'admin') m.read = true; });
-  apiSave(['messages'], true);
-  renderAdminPanel();
-  toast('Marked as read');
-}
-
 function replyAdmin(u) {
   const el = document.getElementById('reply-' + u);
   const text = el ? el.value.trim() : '';
@@ -2406,28 +2374,7 @@ function replyAdmin(u) {
   renderAdminPanel();
   toast('Reply sent to @' + u);
 }
-function deleteMessage(msgId) {
-  if (!state.admin) return toast('Admin only');
-  const isSuper = state.admin.type === 'super';
-  const d = isSuper ? ALL_DUTIES : (db.users[state.admin.username]?.duties || {});
-  if (!isSuper && !d.reply_inbox && !d.moderate_posts) {
-    return toast('No permission to delete messages');
-  }
-  db.messages = db.messages.filter(m => m.id !== msgId);
-  apiSave(['messages'], true);
-  renderAdminTab();
-  toast('Message deleted 🗑️');
-}
 
-function deleteThread(username) {
-  if (!state.admin) return toast('Admin only');
-  db.messages = db.messages.filter(m =>
-    !((m.from === username && m.to === 'admin') || (m.from === 'admin' && m.to === username))
-  );
-  apiSave(['messages'], true);
-  renderAdminTab();
-  toast('Thread with @' + username + ' cleared');
-}
 function tabSettings() {
   const s = db.settings;
   return `
@@ -2458,13 +2405,10 @@ function tabSettings() {
       <label class="adm-time" style="margin-top:8px">Max videos per post</label>
       <input type="number" id="set-mv" min="1" max="3" value="${s.maxVideos || 1}">
       <label class="adm-time">Max video size after compression (MB)</label>
-      <input type="number" id="set-vmb" min="0.2" max="3" step="0.1" value="${s.maxVideoMB || 0.6}">
+      <input type="number" id="set-vmb" min="0.2" max="10" step="0.1" value="${s.maxVideoMB || 3}">
       <label class="adm-time">Max short-video length (seconds)</label>
-      <input type="number" id="set-vsec" min="3" max="30" value="${s.maxVideoSec || 12}">
+      <input type="number" id="set-vsec" min="3" max="60" value="${s.maxVideoSec || 30}">
 
-      <p class="adm-time" style="margin-top:6px">
-        Tip: keep videos ≤ 0.8 MB so total posts stay inside D1 row limits.
-      </p>
       <div class="adm-actions">
         <button class="btn btn-xs btn-primary" onclick="saveLimits()">Save limits</button>
       </div>
@@ -2509,12 +2453,13 @@ function saveLimits() {
   if (mi >= 1 && mi <= 4) db.settings.maxImages = mi;
   if (mb >= 0.2 && mb <= 5) db.settings.maxImageMB = mb;
   if (mv >= 1 && mv <= 3) db.settings.maxVideos = mv;
-  if (vmb >= 0.2 && vmb <= 0.8) db.settings.maxVideoMB = vmb;
-  if (vsec >= 3 && vsec <= 30) db.settings.maxVideoSec = vsec;
+  if (vmb >= 0.2 && vmb <= 10) db.settings.maxVideoMB = vmb;
+  if (vsec >= 3 && vsec <= 60) db.settings.maxVideoSec = vsec;
 
   apiSave(['settings'], true);
   toast('Photo & video limits saved');
 }
+
 function isTypingIn(containerId) {
   const ae = document.activeElement;
   if (!ae) return false;
@@ -2525,11 +2470,8 @@ function isTypingIn(containerId) {
   return !!(cont && cont.contains(ae));
 }
 
-let polling = false;
-let lastAdminSnap = '';
-
 async function pollTick() {
-if (document.hidden) return;
+  if (document.hidden) return;
   if (polling || (!state.user && !state.admin)) return;
   polling = true;
   try {
@@ -2552,7 +2494,6 @@ if (document.hidden) return;
       if (state.activeSection === 'feed' && !isTypingIn('posts-container')) {
         const anyVideoPlaying = Array.from(document.querySelectorAll('#posts-container video'))
           .some(v => !v.paused && !v.ended);
-
         if (currentFeedSnap !== lastFeedSnap && !anyVideoPlaying) {
           renderFeed();
         }
@@ -2567,18 +2508,13 @@ if (document.hidden) return;
 
     const panel = document.getElementById('admin-panel');
     if (state.admin && panel && !panel.classList.contains('hidden') && !isTypingIn('panel-body')) {
-      const adminSnap = JSON.stringify([db.posts, db.messages, db.users, db.settings]);
-      const anyAdminVideoPlaying = Array.from(panel.querySelectorAll('video'))
-        .some(v => !v.paused && !v.ended);
-      if (adminSnap !== lastAdminSnap && !anyAdminVideoPlaying) {
-        lastAdminSnap = adminSnap;
-        renderAdminTab();
-      }
+      renderAdminTab();
     }
   } finally {
     polling = false;
   }
 }
+
 function boot() {
   injectAdminCSS();
 
@@ -2602,7 +2538,6 @@ function boot() {
   });
   document.addEventListener('keydown', e => { if (e.key === 'Escape') closeModal(); });
 
-  // 1. Instant restore from local cache BEFORE network call
   const cached = getCachedUsers();
   if (Object.keys(db.users).length === 0 && Object.keys(cached).length) db.users = cached;
   applyTheme(db.settings.theme || 'light');
@@ -2624,10 +2559,8 @@ function boot() {
     refreshBadges();
   }
 
-  // 2. Background sync with D1
   apiLoad().then(() => {
     cacheUsers();
-
     if (savedUser && !state.admin) {
       if (db.users[savedUser] && db.users[savedUser].banned && state.online) {
         clearSession();
@@ -2636,10 +2569,8 @@ function boot() {
         document.getElementById('auth-screen').classList.remove('hidden');
         toast('Your account has been suspended');
       } else if (db.users[savedUser]) {
-        if (!state.user) {
-          state.user = savedUser;
-          enterApp();
-        } else {
+        if (!state.user) { state.user = savedUser; enterApp(); }
+        else {
           renderHeaderAvatar();
           refreshBadges();
           loadAnnouncement();
@@ -2647,9 +2578,7 @@ function boot() {
           if (state.activeSection === 'profile') renderProfile();
         }
       }
-      // If D1 returned empty users (slow/failed), keep session — do NOT logout
     }
-
     setInterval(pollTick, 2500);
     setInterval(() => { if (state.user || state.admin) beat(); }, 12000);
   });
