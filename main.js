@@ -7,7 +7,7 @@ const DEFAULTS = {
   announcementAt: 0,
   maxImageMB: 1,
   maxImages: 2,
-  maxVideoMB: 0.6,
+  maxVideoMB: 0.5,
   maxVideos: 1,
   maxVideoSec: 12,
   theme: 'light',
@@ -197,16 +197,27 @@ async function flushSave() {
   pendingSaveKeys.clear();
   const payload = {};
   keys.forEach(k => payload[k] = db[k]);
+
   try {
-    await fetch('/api/sync', {
+    const r = await fetch('/api/sync', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload)
     });
-  } catch (e) {}
-  keys.forEach(k => { if (!pendingSaveKeys.has(k)) dirtyKeys.delete(k); });
+    if (!r.ok) {
+      const txt = await r.text().catch(() => '');
+      console.error('Save failed:', r.status, txt);
+      keys.forEach(k => { pendingSaveKeys.add(k); dirtyKeys.add(k); });
+      toast('⚠️ Server save failed: ' + (txt || r.status));
+      return;
+    }
+    keys.forEach(k => { if (!pendingSaveKeys.has(k)) dirtyKeys.delete(k); });
+  } catch (e) {
+    console.error('Sync error:', e);
+    keys.forEach(k => { pendingSaveKeys.add(k); dirtyKeys.add(k); });
+    toast('⚠️ Network error — post will retry');
+  }
 }
-
 function apiSave(keys, immediate) {
   (keys || ['users', 'posts', 'messages', 'notifs', 'settings']).forEach(k => {
     pendingSaveKeys.add(k);
@@ -631,7 +642,6 @@ async function compressVideo(file, maxBytes, maxSec) {
     throw new Error(`Video too long (${Math.ceil(duration)}s). Max ${maxSec}s`);
   }
 
-  // If already small enough and short enough, use as-is
   if (file.size <= maxBytes && duration <= maxSec + 0.3) {
     const dataUrl = await blobToDataUrl(file);
     if (dataUrlSize(dataUrl) <= maxBytes) return dataUrl;
@@ -656,13 +666,16 @@ async function compressVideo(file, maxBytes, maxSec) {
   const baseW = video.videoWidth || 480;
   const baseH = video.videoHeight || 320;
 
-  const scales = [1, 0.75, 0.55, 0.4];
-  const bitrates = [500000, 350000, 220000, 140000];
+  const scales = [0.75, 0.55, 0.4, 0.3, 0.22];
+  const maxAttempts = scales.length;
+  const secs = Math.max(1, Math.min(maxSec, duration || maxSec));
+  const baseBitrate = Math.max(50000, Math.floor((maxBytes * 8 * 0.72) / secs));
+
   let bestDataUrl = '';
 
-  for (let attempt = 0; attempt < scales.length; attempt++) {
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
     const scale = scales[attempt];
-    const targetBitrate = bitrates[attempt];
+    const targetBitrate = Math.max(40000, Math.floor(baseBitrate * Math.pow(0.72, attempt)));
 
     const canvas = document.createElement('canvas');
     const w = Math.max(160, Math.round(baseW * scale));
@@ -733,7 +746,6 @@ async function compressVideo(file, maxBytes, maxSec) {
   }
   return bestDataUrl;
 }
-
 async function onPostVideos(e) {
   const files = Array.from(e.target.files || []);
   e.target.value = '';
@@ -779,29 +791,53 @@ function updateVideoHint() {
 
 function createPost() {
   if (!state.user) return toast('Login first');
-  const text = document.getElementById('post-text').value.trim();
-  const anon = document.getElementById('post-anon').checked;
-  if (!text && !pendingImages.length && !pendingVideos.length) {
+  const btn = document.getElementById('post-btn');
+  const textEl = document.getElementById('post-text');
+  const anonEl = document.getElementById('post-anon');
+  const text = textEl ? textEl.value.trim() : '';
+  const anon = anonEl ? anonEl.checked : false;
+  const imgs = Array.isArray(pendingImages) ? pendingImages.slice() : [];
+  const vids = Array.isArray(pendingVideos) ? pendingVideos.slice() : [];
+
+  if (!text && !imgs.length && !vids.length) {
     return toast('Write something or add a photo/video');
   }
 
-  db.posts.unshift({
-    id: uid(), author: state.user, anonymous: anon, text,
-    images: pendingImages.slice(),
-    videos: pendingVideos.slice(),
+  if (btn) { btn.disabled = true; btn.textContent = 'Posting...'; }
+
+  const newPost = {
+    id: uid(),
+    author: state.user,
+    anonymous: anon,
+    text,
+    images: imgs,
+    videos: vids,
     createdAt: now(),
-    likes: [], comments: [], hidden: false
-  });
+    likes: [],
+    comments: [],
+    hidden: false
+  };
+
+  if (!Array.isArray(db.posts)) db.posts = [];
+  db.posts.unshift(newPost);
   trackTraffic('interaction');
-  apiSave(['posts', 'settings'], true);
-  document.getElementById('post-text').value = '';
-  document.getElementById('post-anon').checked = false;
+
+  if (textEl) textEl.value = '';
+  if (anonEl) anonEl.checked = false;
   pendingImages = [];
   pendingVideos = [];
   renderImgPreview();
   renderVideoPreview();
-  toast(anon ? 'Posted anonymously 🌸' : 'Posted 🌸');
+
+  // Switch to feed immediately so the post shows right away
   showSection('feed');
+  toast(anon ? 'Posted anonymously 🌸' : 'Posted 🌸');
+
+  apiSave(['posts', 'settings'], true);
+
+  setTimeout(() => {
+    if (btn) { btn.disabled = false; btn.textContent = 'Post to timeline'; }
+  }, 700);
 }
 
 function onProfileUpload(e) {
@@ -832,14 +868,17 @@ function canRevealNow() {
 function renderFeed() {
   const c = document.getElementById('posts-container');
   if (!c) return;
-  const list = (Array.isArray(db.posts) ? db.posts : []).filter(p => !p.hidden);
-  if (!list.length) {
-    c.innerHTML = '<div class="empty">No posts yet.<br>Be the first sister to share 💗</div>';
-    return;
+  try {
+    const list = (Array.isArray(db.posts) ? db.posts : []).filter(p => p && !p.hidden);
+    if (!list.length) {
+      c.innerHTML = '<div class="empty">No posts yet.<br>Be the first sister to share 💗</div>';
+      return;
+    }
+    c.innerHTML = list.map(renderPost).join('');
+  } catch (err) {
+    c.innerHTML = `<div class="empty">⚠️ Feed error: ${esc(err.message)}</div>`;
   }
-  c.innerHTML = list.map(renderPost).join('');
 }
-
 function refreshPost(id) {
   const p = db.posts.find(x => x.id === id);
   if (!p) return;
@@ -849,48 +888,53 @@ function refreshPost(id) {
 }
 
 function renderPost(p) {
-  const viewer = actorId();
-  const authorId = p.author || 'admin';
-  const authorName = p.anonymous ? 'Anonymous Sister' : displayNameOf(authorId);
-  const likes = Array.isArray(p.likes) ? p.likes : [];
-  const comments = Array.isArray(p.comments) ? p.comments : [];
-  const images = Array.isArray(p.images) ? p.images : [];
-const videos = Array.isArray(p.videos) ? p.videos : [];
-  const liked = viewer && likes.includes(viewer);
-  const open = !!(state.openComments && state.openComments[p.id]);
-  const canReveal = canRevealNow();
-  const canDelete = (authorId === viewer && viewer) || isAdminNow();
+  try {
+    const viewer = actorId();
+    const authorId = p.author || 'admin';
+    const authorName = p.anonymous ? 'Anonymous Sister' : displayNameOf(authorId);
+    const likes = Array.isArray(p.likes) ? p.likes : [];
+    const comments = Array.isArray(p.comments) ? p.comments : [];
+    const images = Array.isArray(p.images) ? p.images : [];
+    const videos = Array.isArray(p.videos) ? p.videos : [];
+    const liked = viewer && likes.includes(viewer);
+    const open = !!(state.openComments && state.openComments[p.id]);
+    const canReveal = canRevealNow();
+    const canDelete = (authorId === viewer && viewer) || isAdminNow();
 
-  return `
-    <article class="post-card" data-post="${p.id}">
-      <div class="post-head">
-        <div class="post-who ${p.anonymous ? '' : 'clickable'}"
-          ${p.anonymous ? '' : `onclick="openUserProfile('${authorId}')"`}>
-          ${p.anonymous
-            ? `<div class="avatar avatar-fallback" style="background:#b983ff">?</div>`
-            : avatarHTML(authorId)}
-          <div>
-            <div class="post-name">
-              ${esc(authorName)}
-              ${p.anonymous ? '<span class="chip alt">anonymous</span>' : ''}
-              ${p.anonymous && canReveal ? `<span class="chip">real: @${esc(authorId)}</span>` : ''}
+    return `
+      <article class="post-card" data-post="${p.id}">
+        <div class="post-head">
+          <div class="post-who ${p.anonymous ? '' : 'clickable'}"
+            ${p.anonymous ? '' : `onclick="openUserProfile('${authorId}')"`}>
+            ${p.anonymous
+              ? `<div class="avatar avatar-fallback" style="background:#b983ff">?</div>`
+              : avatarHTML(authorId)}
+            <div>
+              <div class="post-name">
+                ${esc(authorName)}
+                ${p.anonymous ? '<span class="chip alt">anonymous</span>' : ''}
+                ${p.anonymous && canReveal ? `<span class="chip">real: @${esc(authorId)}</span>` : ''}
+              </div>
+              <div class="post-time">${timeAgo(p.createdAt || now())}</div>
             </div>
-            <div class="post-time">${timeAgo(p.createdAt || now())}</div>
           </div>
+          ${canDelete ? `<button class="icon-ghost" onclick="event.stopPropagation();deletePost('${p.id}')">🗑️</button>` : ''}
         </div>
-        ${canDelete ? `<button class="icon-ghost" onclick="event.stopPropagation();deletePost('${p.id}')">🗑️</button>` : ''}
-      </div>
-      ${p.text ? `<div class="post-text">${esc(p.text)}</div>` : ''}
-      ${images.length ? `<div class="post-images">${images.map(i => `<img src="${i}" onclick="openLightbox(this.src)">`).join('')}</div>` : ''}
-${videos.length ? `<div class="post-videos">${videos.map(v => `<video src="${v}" controls playsinline preload="metadata"></video>`).join('')}</div>` : ''}
-      <div class="post-actions">
-        <button class="act ${liked ? 'on' : ''}" onclick="toggleLike('${p.id}')">${liked ? '❤️' : '🤍'} ${likes.length}</button>
-        <button class="act" onclick="state.openComments['${p.id}']=!state.openComments['${p.id}'];refreshPost('${p.id}')">💬 ${comments.length}</button>
-      </div>
-      ${open ? renderComments(p) : ''}
-    </article>
-  `;
+        ${p.text ? `<div class="post-text">${esc(p.text)}</div>` : ''}
+        ${images.length ? `<div class="post-images">${images.map(i => `<img src="${i}" onclick="openLightbox(this.src)">`).join('')}</div>` : ''}
+        ${videos.length ? `<div class="post-videos">${videos.map(v => `<video src="${v}" controls playsinline preload="metadata"></video>`).join('')}</div>` : ''}
+        <div class="post-actions">
+          <button class="act ${liked ? 'on' : ''}" onclick="toggleLike('${p.id}')">${liked ? '❤️' : '🤍'} ${likes.length}</button>
+          <button class="act" onclick="state.openComments['${p.id}']=!state.openComments['${p.id}'];refreshPost('${p.id}')">💬 ${comments.length}</button>
+        </div>
+        ${open ? renderComments(p) : ''}
+      </article>
+    `;
+  } catch (err) {
+    return `<div class="post-card"><div class="empty">⚠️ Could not render post: ${esc(err.message)}</div></div>`;
+  }
 }
+
 function renderComments(p) {
   const canReveal = canRevealNow();
   const list = (Array.isArray(p.comments) ? p.comments : []).map(c => `
@@ -2326,7 +2370,7 @@ function saveLimits() {
   if (mi >= 1 && mi <= 4) db.settings.maxImages = mi;
   if (mb >= 0.2 && mb <= 5) db.settings.maxImageMB = mb;
   if (mv >= 1 && mv <= 3) db.settings.maxVideos = mv;
-  if (vmb >= 0.2 && vmb <= 3) db.settings.maxVideoMB = vmb;
+  if (vmb >= 0.2 && vmb <= 0.8) db.settings.maxVideoMB = vmb;
   if (vsec >= 3 && vsec <= 30) db.settings.maxVideoSec = vsec;
 
   apiSave(['settings'], true);
