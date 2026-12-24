@@ -369,3 +369,12 @@ async function handleTelegramMedia(request, env, url) {
     }), { status: 500, headers: CORS });
   }
 }
+if (request.method === 'GET' && path === 'tg-status') {
+  return new Response(JSON.stringify({
+    ok: true,
+    configured: !!(env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_CHAT_ID),
+    botTokenSet: !!env.TELEGRAM_BOT_TOKEN,
+    chatIdSet: !!env.TELEGRAM_CHAT_ID,
+    keys: Object.keys(env).filter(k => k.includes('TELEGRAM') || k === 'DB')
+  }), { headers: CORS });
+}
