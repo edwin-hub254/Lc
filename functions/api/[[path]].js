@@ -20,6 +20,8 @@ const DEFAULT_SETTINGS = {
   maxVideoMB: 3,
   maxVideos: 1,
   maxVideoSec: 30,
+  telegramToken: '',
+  telegramChatId: '',
   theme: 'light',
   traffic: { day: '', views: 0, interactions: 0 }
 };
@@ -53,7 +55,6 @@ async function dbGetPosts(env) {
     } catch {}
   }
 
-  // Safely check legacy 'posts' row ONLY if small (avoids Cloudflare 1102 crash on huge base64 row)
   if (!Object.keys(map).length) {
     try {
       const meta = await env.DB.prepare(
@@ -99,7 +100,6 @@ async function dbSetPosts(env, posts) {
     await env.DB.batch(stmts.slice(i, i + 20));
   }
 
-  // Remove deleted posts
   try {
     const existing = await env.DB.prepare(
       "SELECT key FROM lc_store WHERE key LIKE 'post:%'"
@@ -116,18 +116,30 @@ async function dbSetPosts(env, posts) {
     }
   } catch {}
 
-  // Remove legacy giant posts key
   try {
     await env.DB.prepare("DELETE FROM lc_store WHERE key = 'posts'").run();
   } catch {}
 }
-function tgEnv(env) {
-  return {
-    token: String(env.TELEGRAM_BOT_TOKEN || '').trim(),
-    chatId: String(env.TELEGRAM_CHAT_ID || '').trim()
-  };
-}
 
+async function tgEnv(env) {
+  let token = String(env.TELEGRAM_BOT_TOKEN || '').trim();
+  let chatId = String(env.TELEGRAM_CHAT_ID || '').trim();
+
+  if ((!token || !chatId) && env.DB) {
+    try {
+      const row = await env.DB.prepare(
+        "SELECT value FROM lc_store WHERE key = 'settings'"
+      ).first();
+      if (row) {
+        const s = JSON.parse(row.value || '{}');
+        if (!token && s.telegramToken) token = String(s.telegramToken).trim();
+        if (!chatId && s.telegramChatId) chatId = String(s.telegramChatId).trim();
+      }
+    } catch {}
+  }
+
+  return { token, chatId };
+}
 async function tgSend(token, chatId, method, fieldName, file, filename) {
   const fd = new FormData();
   fd.append('chat_id', chatId);
@@ -144,7 +156,7 @@ async function tgSend(token, chatId, method, fieldName, file, filename) {
 
 async function handleTelegramUpload(request, env) {
   try {
-    const { token, chatId } = tgEnv(env);
+    const { token, chatId } = await tgEnv(env);
     if (!token || !chatId) {
       return new Response(JSON.stringify({
         ok: false,
@@ -217,7 +229,7 @@ async function handleTelegramUpload(request, env) {
 
 async function handleTelegramMedia(request, env, url) {
   try {
-    const { token } = tgEnv(env);
+    const { token } = await tgEnv(env);
     if (!token) {
       return new Response(JSON.stringify({ ok: false, error: 'Telegram not configured' }), { status: 500, headers: CORS });
     }
@@ -259,7 +271,8 @@ async function handleTelegramMedia(request, env, url) {
       error: String(err.message || err).slice(0, 140)
     }), { status: 500, headers: CORS });
   }
-}export async function onRequest(context) {
+}
+export async function onRequest(context) {
   const { request, env } = context;
   if (request.method === 'OPTIONS') return new Response(null, { headers: CORS });
 
@@ -277,7 +290,7 @@ async function handleTelegramMedia(request, env, url) {
     }
 
     if (request.method === 'GET' && path === 'tg-status') {
-      const { token, chatId } = tgEnv(env);
+      const { token, chatId } = await tgEnv(env);
       return new Response(JSON.stringify({
         ok: true,
         configured: !!(token && chatId),
@@ -368,13 +381,4 @@ async function handleTelegramMedia(request, env, url) {
       error: String(err.message || err).slice(0, 140)
     }), { status: 500, headers: CORS });
   }
-}
-if (request.method === 'GET' && path === 'tg-status') {
-  return new Response(JSON.stringify({
-    ok: true,
-    configured: !!(env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_CHAT_ID),
-    botTokenSet: !!env.TELEGRAM_BOT_TOKEN,
-    chatIdSet: !!env.TELEGRAM_CHAT_ID,
-    keys: Object.keys(env).filter(k => k.includes('TELEGRAM') || k === 'DB')
-  }), { headers: CORS });
 }
