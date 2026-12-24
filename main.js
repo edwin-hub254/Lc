@@ -2411,17 +2411,17 @@ function tabSettings() {
 
     <div class="adm-card">
       <h3>⚙️ Photos & Videos Limits</h3>
-      <label class="adm-time">Max photos per post</label>
-      <input type="number" id="set-mi" min="1" max="4" value="${s.maxImages || 2}">
-      <label class="adm-time">Photo compression target (MB)</label>
-      <input type="number" id="set-mb" min="0.2" max="5" step="0.1" value="${s.maxImageMB || 1}">
+      <label class="adm-time">Max photos per post (1–10)</label>
+      <input type="number" id="set-mi" min="1" max="10" value="${s.maxImages || 2}">
+      <label class="adm-time">Photo compression target (MB, 0.2–10)</label>
+      <input type="number" id="set-mb" min="0.2" max="10" step="0.1" value="${s.maxImageMB || 1}">
 
-      <label class="adm-time" style="margin-top:8px">Max videos per post</label>
-      <input type="number" id="set-mv" min="1" max="3" value="${s.maxVideos || 1}">
-      <label class="adm-time">Max video size after compression (MB)</label>
-      <input type="number" id="set-vmb" min="0.2" max="10" step="0.1" value="${s.maxVideoMB || 3}">
-      <label class="adm-time">Max short-video length (seconds)</label>
-      <input type="number" id="set-vsec" min="3" max="60" value="${s.maxVideoSec || 30}">
+      <label class="adm-time" style="margin-top:8px">Max videos per post (1–4)</label>
+      <input type="number" id="set-mv" min="1" max="4" value="${s.maxVideos || 1}">
+      <label class="adm-time">Max video size after compression (MB, 0.2–50)</label>
+      <input type="number" id="set-vmb" min="0.2" max="50" step="0.1" value="${s.maxVideoMB || 3}">
+      <label class="adm-time">Max short-video length (seconds, 3–180)</label>
+      <input type="number" id="set-vsec" min="3" max="180" value="${s.maxVideoSec || 30}">
 
       <div class="adm-actions">
         <button class="btn btn-xs btn-primary" onclick="saveLimits()">Save limits</button>
@@ -2438,7 +2438,6 @@ function tabSettings() {
     </div>
   `;
 }
-
 function saveFounderCreds() {
   const u = document.getElementById('set-su').value.trim();
   const p = document.getElementById('set-sp').value;
@@ -2456,32 +2455,24 @@ function saveMasterPass() {
   apiSave(['settings'], true);
   toast('Master admin password updated');
 }
-function saveTelegramSettings() {
-  const token = document.getElementById('set-tg-token')?.value.trim() || '';
-  const chatId = document.getElementById('set-tg-chat')?.value.trim() || '';
-  if (!token || !chatId) return toast('Enter both Bot Token and Chat ID');
 
-  db.settings.telegramToken = token;
-  db.settings.telegramChatId = chatId;
-  apiSave(['settings'], true);
-  toast('Telegram settings saved 🌸');
-}
 
 function saveLimits() {
-  const mi = parseInt(document.getElementById('set-mi').value, 10);
-  const mb = parseFloat(document.getElementById('set-mb').value);
-  const mv = parseInt(document.getElementById('set-mv').value, 10);
-  const vmb = parseFloat(document.getElementById('set-vmb').value);
-  const vsec = parseInt(document.getElementById('set-vsec').value, 10);
+  const mi = parseInt(document.getElementById('set-mi')?.value, 10);
+  const mb = parseFloat(document.getElementById('set-mb')?.value);
+  const mv = parseInt(document.getElementById('set-mv')?.value, 10);
+  const vmb = parseFloat(document.getElementById('set-vmb')?.value);
+  const vsec = parseInt(document.getElementById('set-vsec')?.value, 10);
 
-  if (mi >= 1 && mi <= 4) db.settings.maxImages = mi;
-  if (mb >= 0.2 && mb <= 5) db.settings.maxImageMB = mb;
-  if (mv >= 1 && mv <= 3) db.settings.maxVideos = mv;
-  if (vmb >= 0.2 && vmb <= 10) db.settings.maxVideoMB = vmb;
-  if (vsec >= 3 && vsec <= 60) db.settings.maxVideoSec = vsec;
+  if (!isNaN(mi) && mi >= 1 && mi <= 10) db.settings.maxImages = mi;
+  if (!isNaN(mb) && mb >= 0.2 && mb <= 10) db.settings.maxImageMB = mb;
+  if (!isNaN(mv) && mv >= 1 && mv <= 4) db.settings.maxVideos = mv;
+  if (!isNaN(vmb) && vmb >= 0.2 && vmb <= 50) db.settings.maxVideoMB = vmb;
+  if (!isNaN(vsec) && vsec >= 3 && vsec <= 180) db.settings.maxVideoSec = vsec;
 
   apiSave(['settings'], true);
-  toast('Photo & video limits saved');
+  toast('Photo & video limits saved 🌸');
+  renderAdminTab();
 }
 
 function isTypingIn(containerId) {
@@ -2531,9 +2522,9 @@ async function pollTick() {
     }
 
     const panel = document.getElementById('admin-panel');
-    if (state.admin && panel && !panel.classList.contains('hidden') && !isTypingIn('panel-body')) {
-      renderAdminTab();
-    }
+if (state.admin && panel && !panel.classList.contains('hidden') && adminTab !== 'settings' && !isTypingIn('panel-body')) {
+  renderAdminTab();
+}
   } finally {
     polling = false;
   }
