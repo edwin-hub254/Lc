@@ -5,6 +5,8 @@ const DEFAULTS = {
   chatPaused: false,
   announcement: '',
   announcementAt: 0,
+  telegramToken: '',
+telegramChatId: '',
   maxImageMB: 1,
   maxImages: 2,
   maxVideoMB: 3,
@@ -2396,6 +2398,18 @@ function tabSettings() {
     </div>
 
     <div class="adm-card">
+      <h3>🤖 Telegram Media Storage</h3>
+      <p class="adm-time">Used for photo/video uploads when Cloudflare env vars are not set.</p>
+      <label class="adm-time">Bot Token</label>
+      <input type="text" id="set-tg-token" value="${esc(s.telegramToken || '')}" placeholder="738...:AA...">
+      <label class="adm-time">Chat ID</label>
+      <input type="text" id="set-tg-chat" value="${esc(s.telegramChatId || '')}" placeholder="848374552">
+      <div class="adm-actions">
+        <button class="btn btn-xs btn-primary" onclick="saveTelegramSettings()">Save Telegram Settings</button>
+      </div>
+    </div>
+
+    <div class="adm-card">
       <h3>⚙️ Photos & Videos Limits</h3>
       <label class="adm-time">Max photos per post</label>
       <input type="number" id="set-mi" min="1" max="4" value="${s.maxImages || 2}">
@@ -2441,6 +2455,16 @@ function saveMasterPass() {
   db.settings.adminPass = p;
   apiSave(['settings'], true);
   toast('Master admin password updated');
+}
+function saveTelegramSettings() {
+  const token = document.getElementById('set-tg-token')?.value.trim() || '';
+  const chatId = document.getElementById('set-tg-chat')?.value.trim() || '';
+  if (!token || !chatId) return toast('Enter both Bot Token and Chat ID');
+
+  db.settings.telegramToken = token;
+  db.settings.telegramChatId = chatId;
+  apiSave(['settings'], true);
+  toast('Telegram settings saved 🌸');
 }
 
 function saveLimits() {
