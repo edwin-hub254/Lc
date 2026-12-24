@@ -174,9 +174,9 @@ async function handleTelegramUpload(request, env) {
     if (!file || typeof file === 'string') {
       return new Response(JSON.stringify({ ok: false, error: 'No file uploaded' }), { status: 400, headers: CORS });
     }
-    if (file.size > 20 * 1024 * 1024) {
-      return new Response(JSON.stringify({ ok: false, error: 'File too large (max 20MB)' }), { status: 400, headers: CORS });
-    }
+    if (file.size > 50 * 1024 * 1024) {
+  return new Response(JSON.stringify({ ok: false, error: 'File too large (max 50MB)' }), { status: 400, headers: CORS });
+}
 
     const mime = String(file.type || 'application/octet-stream');
     let filename = String(file.name || '');
