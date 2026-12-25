@@ -44,10 +44,10 @@ async function dbSet(env, key, value) {
 }
 
 async function dbGetPosts(env) {
+  const map = {};
   const res = await env.DB.prepare(
     "SELECT key, value FROM lc_store WHERE key LIKE 'post:%' ORDER BY updated_at DESC"
   ).all();
-  const map = {};
   for (const r of (res.results || [])) {
     try {
       const p = JSON.parse(r.value);
@@ -66,9 +66,7 @@ async function dbGetPosts(env) {
         ).first();
         if (row) {
           const arr = JSON.parse(row.value);
-          if (Array.isArray(arr)) {
-            arr.forEach(p => { if (p && p.id) map[p.id] = p; });
-          }
+          if (Array.isArray(arr)) arr.forEach(p => { if (p && p.id) map[p.id] = p; });
         }
       }
     } catch {}
@@ -77,14 +75,65 @@ async function dbGetPosts(env) {
   return Object.values(map).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
 }
 
-async function dbSetPosts(env, posts) {
-  if (!Array.isArray(posts)) posts = [];
-  const keep = new Set();
-  const stmts = [];
+async function dbGetMessages(env) {
+  const map = {};
 
-  for (const p of posts) {
-    if (!p || !p.id) continue;
-    keep.add(String(p.id));
+  try {
+    const legacy = await dbGet(env, 'messages');
+    if (Array.isArray(legacy)) {
+      legacy.forEach(m => { if (m && m.id) map[m.id] = m; });
+    }
+  } catch {}
+
+  try {
+    const res = await env.DB.prepare(
+      "SELECT key, value FROM lc_store WHERE key LIKE 'msg:%'"
+    ).all();
+    for (const r of (res.results || [])) {
+      try {
+        const m = JSON.parse(r.value);
+        if (m && m.id) {
+          if (map[m.id] && map[m.id].read) m.read = true;
+          map[m.id] = m;
+        }
+      } catch {}
+    }
+  } catch {}
+
+  return Object.values(map).sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+}
+
+async function dbSetMessages(env, messages, deletedIds) {
+  if (Array.isArray(deletedIds) && deletedIds.length) {
+    for (const id of deletedIds) {
+      try {
+        await env.DB.prepare('DELETE FROM lc_store WHERE key = ?').bind('msg:' + id).run();
+      } catch {}
+    }
+  }
+
+  if (!Array.isArray(messages)) return;
+
+  const existingMap = {};
+  try {
+    const res = await env.DB.prepare(
+      "SELECT key, value FROM lc_store WHERE key LIKE 'msg:%'"
+    ).all();
+    for (const r of (res.results || [])) {
+      try {
+        const m = JSON.parse(r.value);
+        if (m && m.id) existingMap[m.id] = m;
+      } catch {}
+    }
+  } catch {}
+
+  const stmts = [];
+  for (const m of messages) {
+    if (!m || !m.id) continue;
+    const prev = existingMap[m.id];
+    const merged = Object.assign({}, prev || {}, m);
+    merged.read = !!(prev && prev.read) || !!m.read;
+
     stmts.push(
       env.DB.prepare(
         `INSERT INTO lc_store (key, value, updated_at)
@@ -92,32 +141,103 @@ async function dbSetPosts(env, posts) {
          ON CONFLICT(key) DO UPDATE SET
            value = excluded.value,
            updated_at = excluded.updated_at`
-      ).bind('post:' + p.id, JSON.stringify(p), Date.now())
+      ).bind('msg:' + m.id, JSON.stringify(merged), Date.now())
     );
   }
 
-  for (let i = 0; i < stmts.length; i += 15) {
-    await env.DB.batch(stmts.slice(i, i + 15));
+  for (let i = 0; i < stmts.length; i += 20) {
+    await env.DB.batch(stmts.slice(i, i + 20));
   }
 
-  try {
-    const existing = await env.DB.prepare(
-      "SELECT key FROM lc_store WHERE key LIKE 'post:%'"
-    ).all();
-    const del = [];
-    for (const r of (existing.results || [])) {
-      if (!keep.has(r.key.slice(5))) {
-        del.push(env.DB.prepare('DELETE FROM lc_store WHERE key = ?').bind(r.key));
-      }
+  try { await env.DB.prepare("DELETE FROM lc_store WHERE key = 'messages'").run(); } catch {}
+}
+
+async function dbSetPosts(env, posts, deletedPostIds, deletedComments) {
+  if (Array.isArray(deletedPostIds) && deletedPostIds.length) {
+    for (const id of deletedPostIds) {
+      try {
+        await env.DB.prepare('DELETE FROM lc_store WHERE key = ?').bind('post:' + id).run();
+      } catch {}
     }
-    for (let i = 0; i < del.length; i += 15) {
-      await env.DB.batch(del.slice(i, i + 15));
+  }
+
+  if (!Array.isArray(posts)) return;
+
+  const delCommentMap = {};
+  if (Array.isArray(deletedComments)) {
+    deletedComments.forEach(d => {
+      if (d && d.postId && d.commentId) {
+        if (!delCommentMap[d.postId]) delCommentMap[d.postId] = new Set();
+        delCommentMap[d.postId].add(d.commentId);
+      }
+    });
+  }
+
+  const existingMap = {};
+  try {
+    const res = await env.DB.prepare(
+      "SELECT key, value FROM lc_store WHERE key LIKE 'post:%'"
+    ).all();
+    for (const r of (res.results || [])) {
+      try {
+        const p = JSON.parse(r.value);
+        if (p && p.id) existingMap[p.id] = p;
+      } catch {}
     }
   } catch {}
 
+  const stmts = [];
+
+  for (const p of posts) {
+    if (!p || !p.id) continue;
+    const prev = existingMap[p.id];
+    const delSet = delCommentMap[p.id] || new Set();
+    let merged = Object.assign({}, p);
+
+    if (prev) {
+      const cmap = {};
+      (prev.comments || []).forEach(c => {
+        if (c && c.id && !delSet.has(c.id)) cmap[c.id] = c;
+      });
+      (p.comments || []).forEach(c => {
+        if (c && c.id && !delSet.has(c.id)) {
+          if (!cmap[c.id]) cmap[c.id] = c;
+        }
+      });
+      merged.comments = Object.values(cmap).sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+
+      const likesSet = new Set([...(prev.likes || []), ...(p.likes || [])]);
+      merged.likes = Array.from(likesSet);
+
+      const imgsSet = new Set([...(prev.images || []), ...(p.images || [])]);
+      const vidsSet = new Set([...(prev.videos || []), ...(p.videos || [])]);
+      merged.images = Array.from(imgsSet);
+      merged.videos = Array.from(vidsSet);
+
+      if (!merged.author && prev.author) merged.author = prev.author;
+      if (!merged.createdAt && prev.createdAt) merged.createdAt = prev.createdAt;
+      if (typeof merged.hidden === 'undefined') merged.hidden = prev.hidden || false;
+    } else if (delSet.size) {
+      merged.comments = (p.comments || []).filter(c => !delSet.has(c.id));
+    }
+
+    stmts.push(
+      env.DB.prepare(
+        `INSERT INTO lc_store (key, value, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET
+           value = excluded.value,
+           updated_at = excluded.updated_at`
+      ).bind('post:' + p.id, JSON.stringify(merged), Date.now())
+    );
+  }
+
+  for (let i = 0; i < stmts.length; i += 20) {
+    await env.DB.batch(stmts.slice(i, i + 20));
+  }
+
   try { await env.DB.prepare("DELETE FROM lc_store WHERE key = 'posts'").run(); } catch {}
 }
-
 async function tgEnv(env) {
   let token = String(env.TELEGRAM_BOT_TOKEN || '').trim();
   let chatId = String(env.TELEGRAM_CHAT_ID || '').trim();
@@ -153,6 +273,7 @@ async function tgEnv(env) {
 
   return { token, chatId, source };
 }
+
 async function tgSend(token, chatId, method, fieldName, file, filename) {
   const fd = new FormData();
   fd.append('chat_id', chatId);
@@ -173,17 +294,13 @@ async function handleTelegramUpload(request, env) {
     const { token, chatId } = await tgEnv(env);
     if (!token || !chatId) {
       return new Response(JSON.stringify({
-        ok: false,
-        notConfigured: true,
-        error: 'Telegram storage not configured'
+        ok: false, notConfigured: true, error: 'Telegram storage not configured'
       }), { status: 400, headers: CORS });
     }
 
     let form;
     try { form = await request.formData(); }
-    catch {
-      return new Response(JSON.stringify({ ok: false, error: 'Invalid form data' }), { status: 400, headers: CORS });
-    }
+    catch { return new Response(JSON.stringify({ ok: false, error: 'Invalid form data' }), { status: 400, headers: CORS }); }
 
     const file = form.get('file');
     const kind = String(form.get('kind') || 'photo').toLowerCase();
@@ -225,27 +342,20 @@ async function handleTelegramUpload(request, env) {
 
     const res = data.result || {};
     let fileId = '';
-    if (Array.isArray(res.photo) && res.photo.length) {
-      fileId = res.photo[res.photo.length - 1].file_id || '';
-    } else if (res.video && res.video.file_id) {
-      fileId = res.video.file_id;
-    } else if (res.document && res.document.file_id) {
-      fileId = res.document.file_id;
-    }
+    if (Array.isArray(res.photo) && res.photo.length) fileId = res.photo[res.photo.length - 1].file_id || '';
+    else if (res.video && res.video.file_id) fileId = res.video.file_id;
+    else if (res.document && res.document.file_id) fileId = res.document.file_id;
 
     if (!fileId) {
       return new Response(JSON.stringify({ ok: false, error: 'Telegram did not return file_id' }), { status: 502, headers: CORS });
     }
 
     return new Response(JSON.stringify({
-      ok: true,
-      fileId,
-      url: '/api/media?fid=' + encodeURIComponent(fileId)
+      ok: true, fileId, url: '/api/media?fid=' + encodeURIComponent(fileId)
     }), { headers: CORS });
   } catch (err) {
     return new Response(JSON.stringify({
-      ok: false,
-      error: String(err.message || err).slice(0, 140)
+      ok: false, error: String(err.message || err).slice(0, 140)
     }), { status: 500, headers: CORS });
   }
 }
@@ -271,9 +381,12 @@ async function handleTelegramMedia(request, env, url) {
     }
 
     const fileRes = await fetch(`https://api.telegram.org/file/bot${token}/${gf.result.file_path}`);
-    if (!fileRes.ok || !fileRes.body) {
+    if (!fileRes.ok) {
       return new Response(JSON.stringify({ ok: false, error: 'File fetch failed' }), { status: 502, headers: CORS });
     }
+
+    const buf = new Uint8Array(await fileRes.arrayBuffer());
+    const total = buf.byteLength;
 
     const ext = String(gf.result.file_path.split('.').pop() || '').toLowerCase();
     const mimeMap = {
@@ -281,19 +394,45 @@ async function handleTelegramMedia(request, env, url) {
       webp: 'image/webp', gif: 'image/gif',
       mp4: 'video/mp4', webm: 'video/webm', mov: 'video/quicktime', m4v: 'video/mp4', ogv: 'video/ogg'
     };
+    const contentType = mimeMap[ext] || fileRes.headers.get('content-type') || 'application/octet-stream';
 
-    const headers = new Headers();
-    headers.set('Content-Type', mimeMap[ext] || fileRes.headers.get('content-type') || 'application/octet-stream');
-    headers.set('Cache-Control', 'public, max-age=31536000, immutable');
-    headers.set('Access-Control-Allow-Origin', '*');
-    const len = fileRes.headers.get('content-length');
-    if (len) headers.set('Content-Length', len);
+    const baseHeaders = {
+      'Access-Control-Allow-Origin': '*',
+      'Accept-Ranges': 'bytes',
+      'Cache-Control': 'public, max-age=31536000, immutable',
+      'Content-Type': contentType
+    };
 
-    return new Response(fileRes.body, { status: 200, headers });
+    const range = request.headers.get('Range') || request.headers.get('range');
+    if (range && range.startsWith('bytes=')) {
+      const parts = range.replace('bytes=', '').split('-');
+      let start = parts[0] ? parseInt(parts[0], 10) : 0;
+      let end = parts[1] ? parseInt(parts[1], 10) : total - 1;
+      if (isNaN(start) || start < 0) start = 0;
+      if (isNaN(end) || end >= total) end = total - 1;
+      if (start > end) { start = 0; end = total - 1; }
+
+      const chunk = buf.slice(start, end + 1);
+      return new Response(chunk, {
+        status: 206,
+        headers: {
+          ...baseHeaders,
+          'Content-Range': `bytes ${start}-${end}/${total}`,
+          'Content-Length': String(chunk.byteLength)
+        }
+      });
+    }
+
+    return new Response(buf, {
+      status: 200,
+      headers: {
+        ...baseHeaders,
+        'Content-Length': String(total)
+      }
+    });
   } catch (err) {
     return new Response(JSON.stringify({
-      ok: false,
-      error: String(err.message || err).slice(0, 140)
+      ok: false, error: String(err.message || err).slice(0, 140)
     }), { status: 500, headers: CORS });
   }
 }
@@ -301,14 +440,11 @@ async function handleHealth(env) {
   try {
     const row = await env.DB.prepare('SELECT COUNT(*) AS n FROM lc_store').first();
     return new Response(JSON.stringify({
-      ok: true,
-      database: 'lc-db',
-      rows: row ? row.n : 0
+      ok: true, database: 'lc-db', rows: row ? row.n : 0
     }), { headers: CORS });
   } catch (err) {
     return new Response(JSON.stringify({
-      ok: false,
-      error: String(err.message || err).slice(0, 140)
+      ok: false, error: String(err.message || err).slice(0, 140)
     }), { status: 500, headers: CORS });
   }
 }
@@ -337,9 +473,7 @@ async function handleTgStatus(env) {
         if (!token && c.token) { token = String(c.token).trim(); source = 'tg_config'; }
         if (!chatId && c.chatId) { chatId = String(c.chatId).trim(); if (source === 'none') source = 'tg_config'; }
       }
-    } catch (e) {
-      dbError = String(e.message || e);
-    }
+    } catch (e) { dbError = String(e.message || e); }
 
     if ((!token || !chatId) && !dbError) {
       try {
@@ -352,9 +486,7 @@ async function handleTgStatus(env) {
           if (!token && s.telegramToken) { token = String(s.telegramToken).trim(); source = 'settings'; }
           if (!chatId && s.telegramChatId) { chatId = String(s.telegramChatId).trim(); if (source === 'none') source = 'settings'; }
         }
-      } catch (e2) {
-        dbError = String(e2.message || e2);
-      }
+      } catch (e2) { dbError = String(e2.message || e2); }
     }
   }
 
@@ -395,38 +527,65 @@ export async function onRequest(context) {
       return await handleTelegramMedia(request, env, url);
     }
 
+    if (request.method === 'POST' && path === 'typing') {
+      let body;
+      try { body = await request.json(); } catch { body = {}; }
+      const from = String(body.from || '').trim();
+      const to = String(body.to || '').trim();
+      if (!from || !to) return new Response(JSON.stringify({ ok: false }), { headers: CORS });
+
+      let map = (await dbGet(env, 'typing')) || {};
+      const cutoff = Date.now() - 6000;
+      for (const k of Object.keys(map)) {
+        if (map[k] < cutoff) delete map[k];
+      }
+
+      const key = from + '|' + to;
+      if (body.stop) delete map[key];
+      else map[key] = Date.now();
+
+      try { await dbSet(env, 'typing', map); } catch {}
+      return new Response(JSON.stringify({ ok: true }), { headers: CORS });
+    }
+
+    if (request.method === 'GET' && path === 'typing') {
+      const me = url.searchParams.get('me') || '';
+      const withUser = url.searchParams.get('with') || '';
+      let typing = false;
+      try {
+        const map = (await dbGet(env, 'typing')) || {};
+        const key = withUser + '|' + me;
+        const at = map[key] || 0;
+        typing = !!at && (Date.now() - at < 5000);
+      } catch {}
+      return new Response(JSON.stringify({ ok: true, typing }), { headers: CORS });
+    }
+
     if (request.method === 'GET' && path === 'state') {
       const out = {};
       for (const k of KEYS) {
         try { out[k] = await dbGet(env, k); } catch { out[k] = null; }
       }
+      try { out.messages = await dbGetMessages(env); } catch { out.messages = []; }
       try { out.posts = await dbGetPosts(env); } catch { out.posts = []; }
 
-      let existingSettings = out.settings || {};
-      let tgConfig = null;
-      try { tgConfig = await dbGet(env, 'tg_config'); } catch {}
-
+      const existingSettings = out.settings || {};
       const mergedSettings = Object.assign({}, DEFAULT_SETTINGS, existingSettings);
       mergedSettings.traffic = Object.assign(
         { day: '', views: 0, interactions: 0 },
         mergedSettings.traffic || {}
       );
 
-      // Inject Telegram credentials from tg_config/env so Founder Settings displays them
       const resolved = await tgEnv(env);
-      if (!mergedSettings.telegramToken && resolved.token) {
-        mergedSettings.telegramToken = resolved.token;
-      }
-      if (!mergedSettings.telegramChatId && resolved.chatId) {
-        mergedSettings.telegramChatId = resolved.chatId;
-      }
+      if (!mergedSettings.telegramToken && resolved.token) mergedSettings.telegramToken = resolved.token;
+      if (!mergedSettings.telegramChatId && resolved.chatId) mergedSettings.telegramChatId = resolved.chatId;
 
       out.settings = mergedSettings;
       out.users = out.users || {};
-      out.messages = Array.isArray(out.messages) ? out.messages : [];
       out.notifs = Array.isArray(out.notifs) ? out.notifs : [];
       out.presence = out.presence || {};
       out.posts = Array.isArray(out.posts) ? out.posts : [];
+      out.messages = Array.isArray(out.messages) ? out.messages : [];
       out.tgConfigured = !!(resolved.token && resolved.chatId);
 
       return new Response(JSON.stringify(out), { headers: CORS });
@@ -435,11 +594,15 @@ export async function onRequest(context) {
     if (request.method === 'POST' && path === 'sync') {
       let body;
       try { body = await request.json(); }
-      catch {
-        return new Response(JSON.stringify({ ok: false, error: 'Invalid JSON' }), { status: 400, headers: CORS });
-      }
+      catch { return new Response(JSON.stringify({ ok: false, error: 'Invalid JSON' }), { status: 400, headers: CORS }); }
 
       const saved = [];
+
+      if (Array.isArray(body.deletedMsgIds) && body.deletedMsgIds.length) {
+        await dbSetMessages(env, [], body.deletedMsgIds);
+        saved.push('deletedMsgIds');
+      }
+
       for (const k of KEYS) {
         if (body[k] !== undefined) {
           try {
@@ -447,17 +610,12 @@ export async function onRequest(context) {
               const existing = (await dbGet(env, 'settings')) || {};
               const incoming = Object.assign({}, body[k] || {});
 
-              if (!incoming.telegramToken && existing.telegramToken) {
-                incoming.telegramToken = existing.telegramToken;
-              }
-              if (!incoming.telegramChatId && existing.telegramChatId) {
-                incoming.telegramChatId = existing.telegramChatId;
-              }
+              if (!incoming.telegramToken && existing.telegramToken) incoming.telegramToken = existing.telegramToken;
+              if (!incoming.telegramChatId && existing.telegramChatId) incoming.telegramChatId = existing.telegramChatId;
               if (!incoming.superUser && existing.superUser) incoming.superUser = existing.superUser;
               if (!incoming.superPass && existing.superPass) incoming.superPass = existing.superPass;
               if (!incoming.adminPass && existing.adminPass) incoming.adminPass = existing.adminPass;
 
-              // If frontend saved new Telegram credentials in settings, sync to tg_config too
               if (incoming.telegramToken && incoming.telegramChatId) {
                 try {
                   await dbSet(env, 'tg_config', {
@@ -468,6 +626,38 @@ export async function onRequest(context) {
               }
 
               await dbSet(env, 'settings', incoming);
+            } else if (k === 'messages') {
+              await dbSetMessages(env, body[k], body.deletedMsgIds || []);
+            } else if (k === 'notifs') {
+              const existing = (await dbGet(env, 'notifs')) || [];
+              const map = {};
+              existing.forEach(n => { if (n && n.id) map[n.id] = n; });
+              (Array.isArray(body[k]) ? body[k] : []).forEach(n => {
+                if (!n || !n.id) return;
+                const prev = map[n.id];
+                map[n.id] = Object.assign({}, prev || {}, n, { read: !!(prev && prev.read) || !!n.read });
+              });
+              await dbSet(env, 'notifs', Object.values(map).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0)));
+            } else if (k === 'users') {
+              const existing = (await dbGet(env, 'users')) || {};
+              const incoming = body[k] || {};
+              const merged = Object.assign({}, existing);
+              Object.keys(incoming).forEach(u => {
+                const prevU = existing[u] || {};
+                const incU = incoming[u] || {};
+                const outU = Object.assign({}, prevU, incU);
+                const prevFriends = Array.isArray(prevU.friends) ? prevU.friends : [];
+                const incFriends = Array.isArray(incU.friends) ? incU.friends : [];
+                outU.friends = Array.from(new Set([...prevFriends, ...incFriends]));
+                if (!incU._adminAction && prevU.role === 'admin' && incU.role !== 'admin') {
+                  outU.role = prevU.role;
+                  outU.duties = prevU.duties;
+                }
+                if (!incU._adminAction && prevU.banned && !incU.banned) outU.banned = true;
+                if (!incU._adminAction && prevU.muted && !incU.muted) outU.muted = true;
+                merged[u] = outU;
+              });
+              await dbSet(env, 'users', merged);
             } else {
               await dbSet(env, k, body[k]);
             }
@@ -486,14 +676,13 @@ export async function onRequest(context) {
         } catch {}
       }
 
-      if (body.posts !== undefined) {
+      if (body.posts !== undefined || body.deletedPostIds !== undefined || body.deletedComments !== undefined) {
         try {
-          await dbSetPosts(env, body.posts);
+          await dbSetPosts(env, body.posts || [], body.deletedPostIds || [], body.deletedComments || []);
           saved.push('posts');
         } catch (err) {
           return new Response(JSON.stringify({
-            ok: false,
-            error: String(err.message || err).slice(0, 140)
+            ok: false, error: String(err.message || err).slice(0, 140)
           }), { status: 500, headers: CORS });
         }
       }
@@ -519,8 +708,7 @@ export async function onRequest(context) {
     return new Response(JSON.stringify({ ok: false, error: 'Not found', path }), { status: 404, headers: CORS });
   } catch (err) {
     return new Response(JSON.stringify({
-      ok: false,
-      error: String(err.message || err).slice(0, 140)
+      ok: false, error: String(err.message || err).slice(0, 140)
     }), { status: 500, headers: CORS });
   }
 }
