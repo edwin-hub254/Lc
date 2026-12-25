@@ -54,6 +54,26 @@ async function dbGetPosts(env) {
       if (p && p.id) map[p.id] = p;
     } catch {}
   }
+
+  if (!Object.keys(map).length) {
+    try {
+      const meta = await env.DB.prepare(
+        "SELECT length(value) AS len FROM lc_store WHERE key = 'posts'"
+      ).first();
+      if (meta && meta.len && meta.len < 350000) {
+        const row = await env.DB.prepare(
+          "SELECT value FROM lc_store WHERE key = 'posts'"
+        ).first();
+        if (row) {
+          const arr = JSON.parse(row.value);
+          if (Array.isArray(arr)) {
+            arr.forEach(p => { if (p && p.id) map[p.id] = p; });
+          }
+        }
+      }
+    } catch {}
+  }
+
   return Object.values(map).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
 }
 
@@ -97,31 +117,48 @@ async function dbSetPosts(env, posts) {
 
   try { await env.DB.prepare("DELETE FROM lc_store WHERE key = 'posts'").run(); } catch {}
 }
+
 async function tgEnv(env) {
   let token = String(env.TELEGRAM_BOT_TOKEN || '').trim();
   let chatId = String(env.TELEGRAM_CHAT_ID || '').trim();
+  let source = (token || chatId) ? 'env' : 'none';
 
-  if ((!token || !chatId) && env.DB) {
-    try {
-      const row = await env.DB.prepare(
-        "SELECT value FROM lc_store WHERE key = 'settings'"
-      ).first();
-      if (row) {
-        const s = JSON.parse(row.value || '{}');
-        if (!token && s.telegramToken) token = String(s.telegramToken).trim();
-        if (!chatId && s.telegramChatId) chatId = String(s.telegramChatId).trim();
-      }
-    } catch {}
+  if (env.DB) {
+    if (!token || !chatId) {
+      try {
+        const row = await env.DB.prepare(
+          "SELECT value FROM lc_store WHERE key = 'tg_config'"
+        ).first();
+        if (row) {
+          const c = JSON.parse(row.value || '{}');
+          if (!token && c.token) { token = String(c.token).trim(); source = 'tg_config'; }
+          if (!chatId && c.chatId) { chatId = String(c.chatId).trim(); if (source === 'none') source = 'tg_config'; }
+        }
+      } catch {}
+    }
+
+    if (!token || !chatId) {
+      try {
+        const row = await env.DB.prepare(
+          "SELECT value FROM lc_store WHERE key = 'settings'"
+        ).first();
+        if (row) {
+          const s = JSON.parse(row.value || '{}');
+          if (!token && s.telegramToken) { token = String(s.telegramToken).trim(); source = 'settings'; }
+          if (!chatId && s.telegramChatId) { chatId = String(s.telegramChatId).trim(); if (source === 'none') source = 'settings'; }
+        }
+      } catch {}
+    }
   }
 
-  return { token, chatId };
+  return { token, chatId, source };
 }
-
 async function tgSend(token, chatId, method, fieldName, file, filename) {
   const fd = new FormData();
   fd.append('chat_id', chatId);
   fd.append(fieldName, file, filename);
   if (method === 'sendVideo') fd.append('supports_streaming', 'true');
+
   const r = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
     method: 'POST',
     body: fd
@@ -130,6 +167,7 @@ async function tgSend(token, chatId, method, fieldName, file, filename) {
   try { data = await r.json(); } catch { data = null; }
   return data || { ok: false, description: 'Invalid Telegram response' };
 }
+
 async function handleTelegramUpload(request, env) {
   try {
     const { token, chatId } = await tgEnv(env);
@@ -259,6 +297,80 @@ async function handleTelegramMedia(request, env, url) {
     }), { status: 500, headers: CORS });
   }
 }
+async function handleHealth(env) {
+  try {
+    const row = await env.DB.prepare('SELECT COUNT(*) AS n FROM lc_store').first();
+    return new Response(JSON.stringify({
+      ok: true,
+      database: 'lc-db',
+      rows: row ? row.n : 0
+    }), { headers: CORS });
+  } catch (err) {
+    return new Response(JSON.stringify({
+      ok: false,
+      error: String(err.message || err).slice(0, 140)
+    }), { status: 500, headers: CORS });
+  }
+}
+
+async function handleTgStatus(env) {
+  let dbError = null;
+  let tgConfigFound = false;
+  let tgConfigKeys = [];
+  let settingsFound = false;
+
+  let token = String(env.TELEGRAM_BOT_TOKEN || '').trim();
+  let chatId = String(env.TELEGRAM_CHAT_ID || '').trim();
+  let source = (token || chatId) ? 'env' : 'none';
+
+  if (!env.DB) {
+    dbError = 'env.DB undefined (D1 binding missing)';
+  } else {
+    try {
+      const row = await env.DB.prepare(
+        "SELECT value FROM lc_store WHERE key = 'tg_config'"
+      ).first();
+      if (row) {
+        tgConfigFound = true;
+        const c = JSON.parse(row.value || '{}');
+        tgConfigKeys = Object.keys(c);
+        if (!token && c.token) { token = String(c.token).trim(); source = 'tg_config'; }
+        if (!chatId && c.chatId) { chatId = String(c.chatId).trim(); if (source === 'none') source = 'tg_config'; }
+      }
+    } catch (e) {
+      dbError = String(e.message || e);
+    }
+
+    if ((!token || !chatId) && !dbError) {
+      try {
+        const row2 = await env.DB.prepare(
+          "SELECT value FROM lc_store WHERE key = 'settings'"
+        ).first();
+        if (row2) {
+          settingsFound = true;
+          const s = JSON.parse(row2.value || '{}');
+          if (!token && s.telegramToken) { token = String(s.telegramToken).trim(); source = 'settings'; }
+          if (!chatId && s.telegramChatId) { chatId = String(s.telegramChatId).trim(); if (source === 'none') source = 'settings'; }
+        }
+      } catch (e2) {
+        dbError = String(e2.message || e2);
+      }
+    }
+  }
+
+  return new Response(JSON.stringify({
+    ok: true,
+    configured: !!(token && chatId),
+    botTokenSet: !!token,
+    chatIdSet: !!chatId,
+    dbBound: !!env.DB,
+    tgConfigFound,
+    tgConfigKeys,
+    settingsFound,
+    source,
+    dbError
+  }), { headers: CORS });
+}
 export async function onRequest(context) {
   const { request, env } = context;
   if (request.method === 'OPTIONS') return new Response(null, { headers: CORS });
@@ -268,30 +380,19 @@ export async function onRequest(context) {
 
   try {
     if (request.method === 'GET' && path === 'health') {
-      const row = await env.DB.prepare('SELECT COUNT(*) AS n FROM lc_store').first();
-      return new Response(JSON.stringify({
-        ok: true,
-        database: 'lc-db',
-        rows: row ? row.n : 0
-      }), { headers: CORS });
+      return await handleHealth(env);
     }
 
     if (request.method === 'GET' && path === 'tg-status') {
-      const { token, chatId } = await tgEnv(env);
-      return new Response(JSON.stringify({
-        ok: true,
-        configured: !!(token && chatId),
-        botTokenSet: !!token,
-        chatIdSet: !!chatId
-      }), { headers: CORS });
+      return await handleTgStatus(env);
     }
 
     if (request.method === 'POST' && path === 'upload') {
-      return handleTelegramUpload(request, env);
+      return await handleTelegramUpload(request, env);
     }
 
     if (request.method === 'GET' && path === 'media') {
-      return handleTelegramMedia(request, env, url);
+      return await handleTelegramMedia(request, env, url);
     }
 
     if (request.method === 'GET' && path === 'state') {
@@ -301,22 +402,32 @@ export async function onRequest(context) {
       }
       try { out.posts = await dbGetPosts(env); } catch { out.posts = []; }
 
-      if (!out.settings) {
-        out.settings = { ...DEFAULT_SETTINGS };
-        try { await dbSet(env, 'settings', out.settings); } catch {}
-      } else {
-        out.settings = { ...DEFAULT_SETTINGS, ...out.settings };
-        out.settings.traffic = Object.assign(
-          { day: '', views: 0, interactions: 0 },
-          out.settings.traffic || {}
-        );
+      let existingSettings = out.settings || {};
+      let tgConfig = null;
+      try { tgConfig = await dbGet(env, 'tg_config'); } catch {}
+
+      const mergedSettings = Object.assign({}, DEFAULT_SETTINGS, existingSettings);
+      mergedSettings.traffic = Object.assign(
+        { day: '', views: 0, interactions: 0 },
+        mergedSettings.traffic || {}
+      );
+
+      // Inject Telegram credentials from tg_config/env so Founder Settings displays them
+      const resolved = await tgEnv(env);
+      if (!mergedSettings.telegramToken && resolved.token) {
+        mergedSettings.telegramToken = resolved.token;
+      }
+      if (!mergedSettings.telegramChatId && resolved.chatId) {
+        mergedSettings.telegramChatId = resolved.chatId;
       }
 
+      out.settings = mergedSettings;
       out.users = out.users || {};
       out.messages = Array.isArray(out.messages) ? out.messages : [];
       out.notifs = Array.isArray(out.notifs) ? out.notifs : [];
       out.presence = out.presence || {};
       out.posts = Array.isArray(out.posts) ? out.posts : [];
+      out.tgConfigured = !!(resolved.token && resolved.chatId);
 
       return new Response(JSON.stringify(out), { headers: CORS });
     }
@@ -336,18 +447,25 @@ export async function onRequest(context) {
               const existing = (await dbGet(env, 'settings')) || {};
               const incoming = Object.assign({}, body[k] || {});
 
-              // Never wipe Telegram credentials accidentally
               if (!incoming.telegramToken && existing.telegramToken) {
                 incoming.telegramToken = existing.telegramToken;
               }
               if (!incoming.telegramChatId && existing.telegramChatId) {
                 incoming.telegramChatId = existing.telegramChatId;
               }
-
-              // Keep super/admin passwords if blank
               if (!incoming.superUser && existing.superUser) incoming.superUser = existing.superUser;
               if (!incoming.superPass && existing.superPass) incoming.superPass = existing.superPass;
               if (!incoming.adminPass && existing.adminPass) incoming.adminPass = existing.adminPass;
+
+              // If frontend saved new Telegram credentials in settings, sync to tg_config too
+              if (incoming.telegramToken && incoming.telegramChatId) {
+                try {
+                  await dbSet(env, 'tg_config', {
+                    token: String(incoming.telegramToken).trim(),
+                    chatId: String(incoming.telegramChatId).trim()
+                  });
+                } catch {}
+              }
 
               await dbSet(env, 'settings', incoming);
             } else {
@@ -356,6 +474,16 @@ export async function onRequest(context) {
             saved.push(k);
           } catch {}
         }
+      }
+
+      if (body.tg_config !== undefined && body.tg_config) {
+        try {
+          await dbSet(env, 'tg_config', {
+            token: String(body.tg_config.token || '').trim(),
+            chatId: String(body.tg_config.chatId || '').trim()
+          });
+          saved.push('tg_config');
+        } catch {}
       }
 
       if (body.posts !== undefined) {
