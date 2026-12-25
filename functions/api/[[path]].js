@@ -17,9 +17,9 @@ const DEFAULT_SETTINGS = {
   announcementAt: 0,
   maxImageMB: 1,
   maxImages: 2,
-  maxVideoMB: 3,
+  maxVideoMB: 5,
   maxVideos: 1,
-  maxVideoSec: 30,
+  maxVideoSec: 60,
   telegramToken: '',
   telegramChatId: '',
   theme: 'light',
@@ -54,26 +54,6 @@ async function dbGetPosts(env) {
       if (p && p.id) map[p.id] = p;
     } catch {}
   }
-
-  if (!Object.keys(map).length) {
-    try {
-      const meta = await env.DB.prepare(
-        "SELECT length(value) AS len FROM lc_store WHERE key = 'posts'"
-      ).first();
-      if (meta && meta.len && meta.len < 350000) {
-        const row = await env.DB.prepare(
-          "SELECT value FROM lc_store WHERE key = 'posts'"
-        ).first();
-        if (row) {
-          const arr = JSON.parse(row.value);
-          if (Array.isArray(arr)) {
-            arr.forEach(p => { if (p && p.id) map[p.id] = p; });
-          }
-        }
-      }
-    } catch {}
-  }
-
   return Object.values(map).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
 }
 
@@ -96,8 +76,8 @@ async function dbSetPosts(env, posts) {
     );
   }
 
-  for (let i = 0; i < stmts.length; i += 20) {
-    await env.DB.batch(stmts.slice(i, i + 20));
+  for (let i = 0; i < stmts.length; i += 15) {
+    await env.DB.batch(stmts.slice(i, i + 15));
   }
 
   try {
@@ -106,21 +86,17 @@ async function dbSetPosts(env, posts) {
     ).all();
     const del = [];
     for (const r of (existing.results || [])) {
-      const id = r.key.slice(5);
-      if (!keep.has(id)) {
+      if (!keep.has(r.key.slice(5))) {
         del.push(env.DB.prepare('DELETE FROM lc_store WHERE key = ?').bind(r.key));
       }
     }
-    for (let i = 0; i < del.length; i += 20) {
-      await env.DB.batch(del.slice(i, i + 20));
+    for (let i = 0; i < del.length; i += 15) {
+      await env.DB.batch(del.slice(i, i + 15));
     }
   } catch {}
 
-  try {
-    await env.DB.prepare("DELETE FROM lc_store WHERE key = 'posts'").run();
-  } catch {}
+  try { await env.DB.prepare("DELETE FROM lc_store WHERE key = 'posts'").run(); } catch {}
 }
-
 async function tgEnv(env) {
   let token = String(env.TELEGRAM_BOT_TOKEN || '').trim();
   let chatId = String(env.TELEGRAM_CHAT_ID || '').trim();
@@ -154,7 +130,6 @@ async function tgSend(token, chatId, method, fieldName, file, filename) {
   try { data = await r.json(); } catch { data = null; }
   return data || { ok: false, description: 'Invalid Telegram response' };
 }
-
 async function handleTelegramUpload(request, env) {
   try {
     const { token, chatId } = await tgEnv(env);
@@ -168,7 +143,9 @@ async function handleTelegramUpload(request, env) {
 
     let form;
     try { form = await request.formData(); }
-    catch { return new Response(JSON.stringify({ ok: false, error: 'Invalid form data' }), { status: 400, headers: CORS }); }
+    catch {
+      return new Response(JSON.stringify({ ok: false, error: 'Invalid form data' }), { status: 400, headers: CORS });
+    }
 
     const file = form.get('file');
     const kind = String(form.get('kind') || 'photo').toLowerCase();
@@ -176,13 +153,16 @@ async function handleTelegramUpload(request, env) {
       return new Response(JSON.stringify({ ok: false, error: 'No file uploaded' }), { status: 400, headers: CORS });
     }
     if (file.size > 50 * 1024 * 1024) {
-  return new Response(JSON.stringify({ ok: false, error: 'File too large (max 50MB)' }), { status: 400, headers: CORS });
-}
+      return new Response(JSON.stringify({ ok: false, error: 'File too large (max 50MB)' }), { status: 400, headers: CORS });
+    }
 
     const mime = String(file.type || 'application/octet-stream');
     let filename = String(file.name || '');
     if (!filename) {
-      const ext = mime.includes('webm') ? 'webm' : mime.includes('mp4') ? 'mp4' : mime.includes('png') ? 'png' : mime.includes('webp') ? 'webp' : 'jpg';
+      const ext = mime.includes('webm') ? 'webm'
+        : mime.includes('mp4') ? 'mp4'
+        : mime.includes('png') ? 'png'
+        : mime.includes('webp') ? 'webp' : 'jpg';
       filename = `${kind}-${Date.now()}.${ext}`;
     }
 
@@ -207,9 +187,13 @@ async function handleTelegramUpload(request, env) {
 
     const res = data.result || {};
     let fileId = '';
-    if (Array.isArray(res.photo) && res.photo.length) fileId = res.photo[res.photo.length - 1].file_id || '';
-    else if (res.video && res.video.file_id) fileId = res.video.file_id;
-    else if (res.document && res.document.file_id) fileId = res.document.file_id;
+    if (Array.isArray(res.photo) && res.photo.length) {
+      fileId = res.photo[res.photo.length - 1].file_id || '';
+    } else if (res.video && res.video.file_id) {
+      fileId = res.video.file_id;
+    } else if (res.document && res.document.file_id) {
+      fileId = res.document.file_id;
+    }
 
     if (!fileId) {
       return new Response(JSON.stringify({ ok: false, error: 'Telegram did not return file_id' }), { status: 502, headers: CORS });
@@ -234,6 +218,7 @@ async function handleTelegramMedia(request, env, url) {
     if (!token) {
       return new Response(JSON.stringify({ ok: false, error: 'Telegram not configured' }), { status: 500, headers: CORS });
     }
+
     const fid = url.searchParams.get('fid') || '';
     if (!fid || fid.length > 250) {
       return new Response(JSON.stringify({ ok: false, error: 'Invalid file id' }), { status: 400, headers: CORS });
@@ -242,6 +227,7 @@ async function handleTelegramMedia(request, env, url) {
     const gfRes = await fetch(`https://api.telegram.org/bot${token}/getFile?file_id=${encodeURIComponent(fid)}`);
     let gf = null;
     try { gf = await gfRes.json(); } catch { gf = null; }
+
     if (!gf || !gf.ok || !gf.result || !gf.result.file_path) {
       return new Response(JSON.stringify({ ok: false, error: 'File not found' }), { status: 404, headers: CORS });
     }
@@ -320,7 +306,10 @@ export async function onRequest(context) {
         try { await dbSet(env, 'settings', out.settings); } catch {}
       } else {
         out.settings = { ...DEFAULT_SETTINGS, ...out.settings };
-        out.settings.traffic = Object.assign({ day: '', views: 0, interactions: 0 }, out.settings.traffic || {});
+        out.settings.traffic = Object.assign(
+          { day: '', views: 0, interactions: 0 },
+          out.settings.traffic || {}
+        );
       }
 
       out.users = out.users || {};
@@ -335,17 +324,40 @@ export async function onRequest(context) {
     if (request.method === 'POST' && path === 'sync') {
       let body;
       try { body = await request.json(); }
-      catch { return new Response(JSON.stringify({ ok: false, error: 'Invalid JSON' }), { status: 400, headers: CORS }); }
+      catch {
+        return new Response(JSON.stringify({ ok: false, error: 'Invalid JSON' }), { status: 400, headers: CORS });
+      }
 
       const saved = [];
       for (const k of KEYS) {
         if (body[k] !== undefined) {
           try {
-            await dbSet(env, k, body[k]);
+            if (k === 'settings') {
+              const existing = (await dbGet(env, 'settings')) || {};
+              const incoming = Object.assign({}, body[k] || {});
+
+              // Never wipe Telegram credentials accidentally
+              if (!incoming.telegramToken && existing.telegramToken) {
+                incoming.telegramToken = existing.telegramToken;
+              }
+              if (!incoming.telegramChatId && existing.telegramChatId) {
+                incoming.telegramChatId = existing.telegramChatId;
+              }
+
+              // Keep super/admin passwords if blank
+              if (!incoming.superUser && existing.superUser) incoming.superUser = existing.superUser;
+              if (!incoming.superPass && existing.superPass) incoming.superPass = existing.superPass;
+              if (!incoming.adminPass && existing.adminPass) incoming.adminPass = existing.adminPass;
+
+              await dbSet(env, 'settings', incoming);
+            } else {
+              await dbSet(env, k, body[k]);
+            }
             saved.push(k);
           } catch {}
         }
       }
+
       if (body.posts !== undefined) {
         try {
           await dbSetPosts(env, body.posts);
@@ -357,6 +369,7 @@ export async function onRequest(context) {
           }), { status: 500, headers: CORS });
         }
       }
+
       return new Response(JSON.stringify({ ok: true, saved }), { headers: CORS });
     }
 
