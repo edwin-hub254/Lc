@@ -606,20 +606,23 @@ async function uploadMediaDataUrl(dataUrl, kind) {
   }
 
   try {
-    let { r, data } = await tryUpload();
-    if (r.status === 429) {
-      await new Promise(res => setTimeout(res, 1500));
-      ({ r, data } = await tryUpload());
-    }
-    if (r.ok && data && data.ok && data.url) return data.url;
-  } catch (e) {}
+  let { r, data } = await tryUpload();
+  if (r.status === 429) {
+    await new Promise(res => setTimeout(res, 1500));
+    ({ r, data } = await tryUpload());
+  }
+  if (r.ok && data && data.ok && data.url) return data.url;
 
-  // Fallback for small files when Telegram env vars are not set yet
+  const msg = data && data.error
+    ? String(data.error)
+    : ('Upload failed (HTTP ' + r.status + ')');
+  throw new Error(msg);
+} catch (e) {
   const size = dataUrlSize(dataUrl);
   if (kind === 'photo' && size <= 220 * 1024) return dataUrl;
   if (kind === 'video' && size <= 320 * 1024) return dataUrl;
-
-  throw new Error('Media upload unavailable. Add TELEGRAM_BOT_TOKEN & TELEGRAM_CHAT_ID in Cloudflare and redeploy, or use a smaller file.');
+  throw new Error(e.message || 'Media upload failed');
+}
 }
 function onPostImages(e) {
   const files = Array.from(e.target.files || []);
