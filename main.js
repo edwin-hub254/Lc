@@ -5,17 +5,16 @@ const DEFAULTS = {
   chatPaused: false,
   announcement: '',
   announcementAt: 0,
-  telegramToken: '',
-telegramChatId: '',
   maxImageMB: 1,
   maxImages: 2,
-  maxVideoMB: 3,
+  maxVideoMB: 5,
   maxVideos: 1,
-  maxVideoSec: 30,
+  maxVideoSec: 60,
+  telegramToken: '',
+  telegramChatId: '',
   theme: 'light',
   traffic: { day: '', views: 0, interactions: 0 }
 };
-
 const ALL_DUTIES = {
   moderate_posts: 'Moderate posts',
   moderate_comments: 'Moderate comments',
@@ -606,23 +605,22 @@ async function uploadMediaDataUrl(dataUrl, kind) {
   }
 
   try {
-  let { r, data } = await tryUpload();
-  if (r.status === 429) {
-    await new Promise(res => setTimeout(res, 1500));
-    ({ r, data } = await tryUpload());
-  }
-  if (r.ok && data && data.ok && data.url) return data.url;
+    let { r, data } = await tryUpload();
+    if (r.status === 429) {
+      await new Promise(res => setTimeout(res, 1500));
+      ({ r, data } = await tryUpload());
+    }
+    if (r.ok && data && data.ok && data.url) return data.url;
+  } catch (e) {}
 
-  const msg = data && data.error
-    ? String(data.error)
-    : ('Upload failed (HTTP ' + r.status + ')');
-  throw new Error(msg);
-} catch (e) {
+  // Automatic per-post D1 fallback (each post has its own 2MB D1 row)
   const size = dataUrlSize(dataUrl);
-  if (kind === 'photo' && size <= 220 * 1024) return dataUrl;
-  if (kind === 'video' && size <= 320 * 1024) return dataUrl;
-  throw new Error(e.message || 'Media upload failed');
-}
+  const maxFallback = kind === 'photo' ? 1250 * 1024 : 1100 * 1024;
+  if (size <= maxFallback) return dataUrl;
+
+  throw new Error(kind === 'video'
+    ? 'Video too large for direct storage. Pick a shorter clip or configure Telegram.'
+    : 'Photo too large. Pick a smaller photo.');
 }
 function onPostImages(e) {
   const files = Array.from(e.target.files || []);
@@ -634,13 +632,13 @@ function onPostImages(e) {
 
   toast('Uploading photo(s)…');
   take.forEach(f => {
-    compressImage(f, (db.settings.maxImageMB || 1) * 1024 * 1024)
+    const targetMB = state.tgConfigured ? (db.settings.maxImageMB || 1) : 0.35;
+    compressImage(f, targetMB * 1024 * 1024)
       .then(dataUrl => uploadMediaDataUrl(dataUrl, 'photo'))
       .then(url => { pendingImages.push(url); renderImgPreview(); })
       .catch(err => toast('⚠️ ' + (err.message || 'Photo upload failed')));
   });
 }
-
 function renderImgPreview() {
   const el = document.getElementById('img-preview');
   if (!el) return;
@@ -662,20 +660,26 @@ function getVideoDuration(file) {
 
 async function compressVideo(file, maxBytes, maxSec) {
   const duration = await getVideoDuration(file);
-  if (duration > maxSec + 0.6) {
+  if (duration > maxSec + 1) {
     throw new Error(`Video too long (${Math.ceil(duration)}s). Max ${maxSec}s`);
   }
-  if (file.size <= maxBytes && duration <= maxSec + 0.3) {
-    const dataUrl = await blobToDataUrl(file);
-    if (dataUrlSize(dataUrl) <= maxBytes) return dataUrl;
+
+  // Use original if already small enough
+  if (file.size <= maxBytes && duration <= maxSec + 0.5) {
+    const direct = await blobToDataUrl(file);
+    if (dataUrlSize(direct) <= maxBytes) return direct;
   }
+
   if (typeof MediaRecorder === 'undefined') {
-    throw new Error('Browser cannot compress video. Pick a smaller file.');
+    const direct = await blobToDataUrl(file);
+    if (dataUrlSize(direct) <= 1250 * 1024) return direct;
+    throw new Error('Browser cannot compress video');
   }
 
   const video = document.createElement('video');
-  video.muted = false;
+  video.muted = true;
   video.playsInline = true;
+  video.setAttribute('playsinline', '');
   video.preload = 'auto';
   const srcUrl = URL.createObjectURL(file);
   video.src = srcUrl;
@@ -685,21 +689,39 @@ async function compressVideo(file, maxBytes, maxSec) {
     video.onerror = () => rej(new Error('Could not read video'));
   });
 
-  const baseW = video.videoWidth || 480;
-  const baseH = video.videoHeight || 320;
-  const scales = [0.8, 0.6, 0.45, 0.32, 0.22];
+  const baseW = video.videoWidth || 640;
+  const baseH = video.videoHeight || 360;
+  const scales = [0.75, 0.55, 0.4, 0.28, 0.2];
   const secs = Math.max(1, Math.min(maxSec, duration || maxSec));
-  const baseBitrate = Math.max(60000, Math.floor((maxBytes * 8 * 0.72) / secs));
+  const baseBitrate = Math.max(80000, Math.floor((maxBytes * 8 * 0.75) / secs));
   let bestDataUrl = '';
+
+  function pickMime() {
+    const candidates = [
+      'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
+      'video/mp4',
+      'video/webm;codecs=vp8,opus',
+      'video/webm'
+    ];
+    for (const m of candidates) {
+      if (MediaRecorder.isTypeSupported(m)) return m;
+    }
+    return '';
+  }
+
+  const mime = pickMime();
+  if (!mime) throw new Error('Video recording not supported on this browser');
 
   for (let attempt = 0; attempt < scales.length; attempt++) {
     const scale = scales[attempt];
-    const targetBitrate = Math.max(45000, Math.floor(baseBitrate * Math.pow(0.72, attempt)));
+    const targetBitrate = Math.max(50000, Math.floor(baseBitrate * Math.pow(0.75, attempt)));
     const canvas = document.createElement('canvas');
-    const w = Math.max(160, Math.round(baseW * scale));
+    const w = Math.max(180, Math.round(baseW * scale));
     const h = Math.max(120, Math.round(baseH * scale));
     canvas.width = w; canvas.height = h;
     const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#000';
+    ctx.fillRect(0, 0, w, h);
 
     const stream = canvas.captureStream(24);
     try {
@@ -708,13 +730,6 @@ async function compressVideo(file, maxBytes, maxSec) {
       }
     } catch (e) {}
 
-    const mime = MediaRecorder.isTypeSupported('video/webm;codecs=vp8,opus')
-      ? 'video/webm;codecs=vp8,opus'
-      : (MediaRecorder.isTypeSupported('video/webm')
-        ? 'video/webm'
-        : (MediaRecorder.isTypeSupported('video/mp4') ? 'video/mp4' : ''));
-    if (!mime) throw new Error('Video recording not supported');
-
     const chunks = [];
     const recorder = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: targetBitrate });
     recorder.ondataavailable = e => { if (e.data && e.data.size) chunks.push(e.data); };
@@ -722,19 +737,27 @@ async function compressVideo(file, maxBytes, maxSec) {
 
     video.currentTime = 0;
     recorder.start(200);
-    await video.play().catch(() => {});
+    try { await video.play(); } catch (e) {}
 
     await new Promise(resolve => {
-      const maxPlayMs = Math.min(maxSec, duration || maxSec) * 1000 + 300;
-      const timer = setTimeout(finish, maxPlayMs);
-      function finish() { clearTimeout(timer); resolve(); }
-      video.onended = finish;
-      function draw() {
+      const maxPlayMs = Math.min(maxSec, duration || maxSec) * 1000 + 400;
+      let finished = false;
+      const finish = () => {
+        if (finished) return;
+        finished = true;
+        clearInterval(drawTimer);
+        clearTimeout(maxTimer);
+        resolve();
+      };
+      const maxTimer = setTimeout(finish, maxPlayMs);
+      const draw = () => {
+        if (finished) return;
         if (video.ended || video.currentTime >= maxSec) { finish(); return; }
-        ctx.drawImage(video, 0, 0, w, h);
-        requestAnimationFrame(draw);
-      }
+        if (video.readyState >= 2) ctx.drawImage(video, 0, 0, w, h);
+      };
+      const drawTimer = setInterval(draw, 1000 / 24);
       draw();
+      video.onended = finish;
     });
 
     try { recorder.stop(); } catch (e) {}
@@ -743,24 +766,21 @@ async function compressVideo(file, maxBytes, maxSec) {
 
     const blob = new Blob(chunks, { type: mime.split(';')[0] });
     const dataUrl = await blobToDataUrl(blob);
-    bestDataUrl = dataUrl;
+    if (dataUrlSize(dataUrl) > 0) bestDataUrl = dataUrl;
     if (dataUrlSize(dataUrl) <= maxBytes) break;
   }
 
   URL.revokeObjectURL(srcUrl);
-  if (!bestDataUrl || dataUrlSize(bestDataUrl) > maxBytes) {
-    throw new Error('Video too large even after compression. Try a shorter clip.');
-  }
+  if (!bestDataUrl) throw new Error('Video compression failed');
   return bestDataUrl;
 }
-
 async function onPostVideos(e) {
   const files = Array.from(e.target.files || []);
   e.target.value = '';
   if (!files.length) return;
 
   const maxV = db.settings.maxVideos || 1;
-  const maxMB = db.settings.maxVideoMB || 3;
+  const maxMB = state.tgConfigured ? (db.settings.maxVideoMB || 3) : 0.75;
   const maxSec = db.settings.maxVideoSec || 30;
   if (pendingVideos.length >= maxV) return toast(`Max ${maxV} video per post`);
 
@@ -777,7 +797,6 @@ async function onPostVideos(e) {
     toast('⚠️ ' + (err.message || 'Could not process video'));
   }
 }
-
 function renderVideoPreview() {
   const el = document.getElementById('video-preview');
   if (!el) return;
@@ -793,11 +812,10 @@ function updateVideoHint() {
   const hint = document.getElementById('video-limit-hint');
   if (!hint) return;
   const maxV = db.settings.maxVideos || 1;
-  const maxMB = db.settings.maxVideoMB || 3;
-  const maxSec = db.settings.maxVideoSec || 30;
+  const maxMB = db.settings.maxVideoMB || 5;
+  const maxSec = db.settings.maxVideoSec || 60;
   hint.textContent = `🎬 Add short video — max ${maxV}, ≤ ${maxSec}s, ≤ ${maxMB} MB`;
 }
-
 function createPost() {
   if (!state.user) return toast('Login first');
   const btn = document.getElementById('post-btn');
@@ -935,7 +953,7 @@ function renderPost(p) {
         </div>
         ${p.text ? `<div class="post-text">${esc(p.text)}</div>` : ''}
         ${images.length ? `<div class="post-images">${images.map(i => `<img src="${i}" onclick="openLightbox(this.src)">`).join('')}</div>` : ''}
-        ${videos.length ? `<div class="post-videos">${videos.map(v => `<video src="${v}" controls playsinline preload="metadata"></video>`).join('')}</div>` : ''}
+       ${videos.length ? `<div class="post-videos">${videos.map(v => `<video src="${v}" controls playsinline webkit-playsinline preload="metadata"></video>`).join('')}</div>` : ''}
         <div class="post-actions">
           <button class="act ${liked ? 'on' : ''}" onclick="toggleLike('${p.id}')">${liked ? '❤️' : '🤍'} ${likes.length}</button>
           <button class="act" onclick="state.openComments['${p.id}']=!state.openComments['${p.id}'];refreshPost('${p.id}')">💬 ${comments.length}</button>
@@ -2402,7 +2420,7 @@ function tabSettings() {
 
     <div class="adm-card">
       <h3>🤖 Telegram Media Storage</h3>
-      <p class="adm-time">Used for photo/video uploads when Cloudflare env vars are not set.</p>
+      <p class="adm-time">Stores photos & videos in Telegram so D1 stays tiny.</p>
       <label class="adm-time">Bot Token</label>
       <input type="text" id="set-tg-token" value="${esc(s.telegramToken || '')}" placeholder="738...:AA...">
       <label class="adm-time">Chat ID</label>
@@ -2422,9 +2440,9 @@ function tabSettings() {
       <label class="adm-time" style="margin-top:8px">Max videos per post (1–4)</label>
       <input type="number" id="set-mv" min="1" max="4" value="${s.maxVideos || 1}">
       <label class="adm-time">Max video size after compression (MB, 0.2–50)</label>
-      <input type="number" id="set-vmb" min="0.2" max="50" step="0.1" value="${s.maxVideoMB || 3}">
+      <input type="number" id="set-vmb" min="0.2" max="50" step="0.1" value="${s.maxVideoMB || 5}">
       <label class="adm-time">Max short-video length (seconds, 3–180)</label>
-      <input type="number" id="set-vsec" min="3" max="180" value="${s.maxVideoSec || 30}">
+      <input type="number" id="set-vsec" min="3" max="180" value="${s.maxVideoSec || 60}">
 
       <div class="adm-actions">
         <button class="btn btn-xs btn-primary" onclick="saveLimits()">Save limits</button>
@@ -2440,6 +2458,36 @@ function tabSettings() {
       </div>
     </div>
   `;
+}
+
+function saveLimits() {
+  const mi = parseInt(document.getElementById('set-mi')?.value, 10);
+  const mb = parseFloat(document.getElementById('set-mb')?.value);
+  const mv = parseInt(document.getElementById('set-mv')?.value, 10);
+  const vmb = parseFloat(document.getElementById('set-vmb')?.value);
+  const vsec = parseInt(document.getElementById('set-vsec')?.value, 10);
+
+  if (!isNaN(mi) && mi >= 1 && mi <= 10) db.settings.maxImages = mi;
+  if (!isNaN(mb) && mb >= 0.2 && mb <= 10) db.settings.maxImageMB = mb;
+  if (!isNaN(mv) && mv >= 1 && mv <= 4) db.settings.maxVideos = mv;
+  if (!isNaN(vmb) && vmb >= 0.2 && vmb <= 50) db.settings.maxVideoMB = vmb;
+  if (!isNaN(vsec) && vsec >= 3 && vsec <= 180) db.settings.maxVideoSec = vsec;
+
+  apiSave(['settings'], true);
+  toast('Photo & video limits saved 🌸');
+  renderAdminTab();
+}
+
+function saveTelegramSettings() {
+  const token = document.getElementById('set-tg-token')?.value.trim() || '';
+  const chatId = document.getElementById('set-tg-chat')?.value.trim() || '';
+  if (!token || !chatId) return toast('Enter both Bot Token and Chat ID');
+
+  db.settings.telegramToken = token;
+  db.settings.telegramChatId = chatId;
+  state.tgConfigured = true;
+  apiSave(['settings'], true);
+  toast('Telegram settings saved 🌸');
 }
 function saveFounderCreds() {
   const u = document.getElementById('set-su').value.trim();
@@ -2458,7 +2506,17 @@ function saveMasterPass() {
   apiSave(['settings'], true);
   toast('Master admin password updated');
 }
+function saveTelegramSettings() {
+  const token = document.getElementById('set-tg-token')?.value.trim() || '';
+  const chatId = document.getElementById('set-tg-chat')?.value.trim() || '';
+  if (!token || !chatId) return toast('Enter both Bot Token and Chat ID');
 
+  db.settings.telegramToken = token;
+  db.settings.telegramChatId = chatId;
+  state.tgConfigured = true;
+  apiSave(['settings'], true);
+  toast('Telegram settings saved 🌸');
+}
 
 function saveLimits() {
   const mi = parseInt(document.getElementById('set-mi')?.value, 10);
@@ -2576,6 +2634,10 @@ function boot() {
   } else {
     refreshBadges();
   }
+fetch('/api/tg-status', { headers: { 'Accept': 'application/json' } })
+  .then(r => r.json())
+  .then(d => { state.tgConfigured = !!(d && d.configured); })
+  .catch(() => { state.tgConfigured = false; });
 
   apiLoad().then(() => {
     cacheUsers();
